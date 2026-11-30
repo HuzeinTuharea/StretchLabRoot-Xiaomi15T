@@ -2,12 +2,15 @@ package com.stretchlab.root
 
 import android.annotation.SuppressLint
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.graphics.SurfaceTexture
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.InputDevice
 import android.view.MotionEvent
@@ -15,7 +18,12 @@ import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
+import android.widget.Button
+import android.widget.CheckBox
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -25,7 +33,9 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.topjohnwu.superuser.ipc.RootService
+import java.util.Locale
 import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 
 class StretchActivity : AppCompatActivity(), TextureView.SurfaceTextureListener {
 
@@ -35,10 +45,25 @@ class StretchActivity : AppCompatActivity(), TextureView.SurfaceTextureListener 
         const val EXTRA_HEIGHT = "extra_height"
         const val EXTRA_DPI = "extra_dpi"
         const val EXTRA_FULL_STRETCH = "extra_full_stretch"
+        const val EXTRA_SENS_X = "extra_sens_x"
+        const val EXTRA_SENS_Y = "extra_sens_y"
+        const val EXTRA_RIGHT_HALF_ONLY = "extra_right_half_only"
+        const val EXTRA_CROSSHAIR_ENABLED = "extra_crosshair_enabled"
+        const val EXTRA_CROSSHAIR_SIZE = "extra_crosshair_size"
+        const val EXTRA_CROSSHAIR_COLOR = "extra_crosshair_color"
     }
+
+    private data class PointerState(
+        var lastPhysX: Float,
+        var lastPhysY: Float,
+        var virtX: Float,
+        var virtY: Float,
+        val calibrate: Boolean
+    )
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var textureView: TextureView
+    private lateinit var viewCrosshairDot: View
     private lateinit var tvOverlayStatus: TextView
     private lateinit var btnControlPill: TextView
 
@@ -47,6 +72,15 @@ class StretchActivity : AppCompatActivity(), TextureView.SurfaceTextureListener 
     private var virtHeight = 1280
     private var virtDpi = 400
     private var fullStretch = true
+
+    private var sensX = 1.0f
+    private var sensY = 1.0f
+    private var rightHalfOnly = true
+    private var crosshairEnabled = false
+    private var crosshairSizeDp = 4
+    private var crosshairColor = MainActivity.COLOR_GREEN
+
+    private val activePointers = HashMap<Int, PointerState>()
 
     private var rootService: IDisplayRootService? = null
     private var renderSurface: Surface? = null
@@ -82,13 +116,23 @@ class StretchActivity : AppCompatActivity(), TextureView.SurfaceTextureListener 
         virtDpi = intent.getIntExtra(EXTRA_DPI, 400)
         fullStretch = intent.getBooleanExtra(EXTRA_FULL_STRETCH, true)
 
+        sensX = intent.getFloatExtra(EXTRA_SENS_X, 1.0f)
+        sensY = intent.getFloatExtra(EXTRA_SENS_Y, 1.0f)
+        rightHalfOnly = intent.getBooleanExtra(EXTRA_RIGHT_HALF_ONLY, true)
+        crosshairEnabled = intent.getBooleanExtra(EXTRA_CROSSHAIR_ENABLED, false)
+        crosshairSizeDp = intent.getIntExtra(EXTRA_CROSSHAIR_SIZE, 4).coerceIn(2, 12)
+        crosshairColor = intent.getIntExtra(EXTRA_CROSSHAIR_COLOR, MainActivity.COLOR_GREEN)
+
         setupFullscreenWindow()
         setContentView(R.layout.activity_stretch)
 
         rootContainer = findViewById(R.id.rootContainer)
         textureView = findViewById(R.id.textureView)
+        viewCrosshairDot = findViewById(R.id.viewCrosshairDot)
         tvOverlayStatus = findViewById(R.id.tvOverlayStatus)
         btnControlPill = findViewById(R.id.btnControlPill)
+
+        applyCrosshairStyle()
 
         textureView.surfaceTextureListener = this
         textureView.setOnTouchListener { view, event ->
@@ -122,6 +166,46 @@ class StretchActivity : AppCompatActivity(), TextureView.SurfaceTextureListener 
         val svcIntent = Intent(this, DisplayRootService::class.java)
         RootService.bind(svcIntent, serviceConnection)
         isBound = true
+    }
+
+    private fun dpToPx(dp: Int): Int {
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            dp.toFloat(),
+            resources.displayMetrics
+        ).toInt().coerceAtLeast(1)
+    }
+
+    private fun applyCrosshairStyle() {
+        if (!crosshairEnabled) {
+            viewCrosshairDot.visibility = View.GONE
+            return
+        }
+        val sizePx = dpToPx(crosshairSizeDp)
+        val lp = viewCrosshairDot.layoutParams as FrameLayout.LayoutParams
+        lp.width = sizePx
+        lp.height = sizePx
+        lp.gravity = Gravity.CENTER
+        viewCrosshairDot.layoutParams = lp
+
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(crosshairColor)
+            setStroke(dpToPx(1), 0xCC000000.toInt())
+        }
+        viewCrosshairDot.background = bg
+        viewCrosshairDot.visibility = View.VISIBLE
+    }
+
+    private fun saveLivePrefs() {
+        getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putFloat(MainActivity.KEY_SENS_X, sensX)
+            .putFloat(MainActivity.KEY_SENS_Y, sensY)
+            .putBoolean(MainActivity.KEY_RIGHT_HALF, rightHalfOnly)
+            .putBoolean(MainActivity.KEY_CROSSHAIR_ON, crosshairEnabled)
+            .putInt(MainActivity.KEY_CROSSHAIR_SIZE, crosshairSizeDp)
+            .putInt(MainActivity.KEY_CROSSHAIR_COLOR, crosshairColor)
+            .apply()
     }
 
     private fun setupFullscreenWindow() {
@@ -252,9 +336,39 @@ class StretchActivity : AppCompatActivity(), TextureView.SurfaceTextureListener 
         val viewH = view.height.toFloat()
         if (viewW <= 0f || viewH <= 0f) return
 
-        val scaleX = virtWidth.toFloat() / viewW
-        val scaleY = virtHeight.toFloat() / viewH
+        val baseScaleX = virtWidth.toFloat() / viewW
+        val baseScaleY = virtHeight.toFloat() / viewH
+        val maxVirtX = (virtWidth - 1).toFloat()
+        val maxVirtY = (virtHeight - 1).toFloat()
+
+        val actionMasked = src.actionMasked
+        val actionIndex = src.actionIndex
         val count = src.pointerCount
+
+        if (actionMasked == MotionEvent.ACTION_DOWN) {
+            activePointers.clear()
+            val pid = src.getPointerId(0)
+            val px = src.getX(0)
+            val py = src.getY(0)
+            val shouldCal = !rightHalfOnly || px >= viewW * 0.45f
+            activePointers[pid] = PointerState(
+                px, py,
+                (px * baseScaleX).coerceIn(0f, maxVirtX),
+                (py * baseScaleY).coerceIn(0f, maxVirtY),
+                shouldCal
+            )
+        } else if (actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+            val pid = src.getPointerId(actionIndex)
+            val px = src.getX(actionIndex)
+            val py = src.getY(actionIndex)
+            val shouldCal = !rightHalfOnly || px >= viewW * 0.45f
+            activePointers[pid] = PointerState(
+                px, py,
+                (px * baseScaleX).coerceIn(0f, maxVirtX),
+                (py * baseScaleY).coerceIn(0f, maxVirtY),
+                shouldCal
+            )
+        }
 
         val props = Array(count) { i ->
             MotionEvent.PointerProperties().also { src.getPointerProperties(i, it) }
@@ -262,10 +376,38 @@ class StretchActivity : AppCompatActivity(), TextureView.SurfaceTextureListener 
         val coords = Array(count) { i ->
             MotionEvent.PointerCoords().also {
                 src.getPointerCoords(i, it)
-                it.x = (it.x * scaleX).coerceIn(0f, (virtWidth - 1).toFloat())
-                it.y = (it.y * scaleY).coerceIn(0f, (virtHeight - 1).toFloat())
-                it.touchMajor *= scaleX
-                it.touchMinor *= scaleY
+                val pid = src.getPointerId(i)
+                val px = it.x
+                val py = it.y
+
+                var state = activePointers[pid]
+                if (state == null) {
+                    val shouldCal = !rightHalfOnly || px >= viewW * 0.45f
+                    state = PointerState(
+                        px, py,
+                        (px * baseScaleX).coerceIn(0f, maxVirtX),
+                        (py * baseScaleY).coerceIn(0f, maxVirtY),
+                        shouldCal
+                    )
+                    activePointers[pid] = state
+                } else {
+                    if (state.calibrate && (sensX != 1.0f || sensY != 1.0f)) {
+                        val dx = px - state.lastPhysX
+                        val dy = py - state.lastPhysY
+                        state.virtX = (state.virtX + dx * baseScaleX * sensX).coerceIn(0f, maxVirtX)
+                        state.virtY = (state.virtY + dy * baseScaleY * sensY).coerceIn(0f, maxVirtY)
+                    } else {
+                        state.virtX = (px * baseScaleX).coerceIn(0f, maxVirtX)
+                        state.virtY = (py * baseScaleY).coerceIn(0f, maxVirtY)
+                    }
+                    state.lastPhysX = px
+                    state.lastPhysY = py
+                }
+
+                it.x = state.virtX
+                it.y = state.virtY
+                it.touchMajor *= baseScaleX
+                it.touchMinor *= baseScaleY
             }
         }
 
@@ -292,19 +434,27 @@ class StretchActivity : AppCompatActivity(), TextureView.SurfaceTextureListener 
         } finally {
             remapped.recycle()
         }
+
+        if (actionMasked == MotionEvent.ACTION_POINTER_UP) {
+            activePointers.remove(src.getPointerId(actionIndex))
+        } else if (actionMasked == MotionEvent.ACTION_UP || actionMasked == MotionEvent.ACTION_CANCEL) {
+            activePointers.clear()
+        }
     }
 
     private fun showControlDialog() {
         val items = arrayOf(
+            "Kalibrasi Recoil X/Y & Crosshair (Live)",
             "Launch / Fokus Ulang Game ($targetPackage)",
             "Kirim Tombol Back ke Game",
             "Tutup Sesi & Hancurkan Virtual Display"
         )
         AlertDialog.Builder(this)
-            .setTitle("StretchLab (${virtWidth}x${virtHeight} | ID: $activeDisplayId)")
+            .setTitle("StretchLab (${virtWidth}x${virtHeight} | X:${String.format(Locale.US, "%.2f", sensX)} Y:${String.format(Locale.US, "%.2f", sensY)})")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> {
+                    0 -> showLiveCalibrationDialog()
+                    1 -> {
                         val svc = rootService
                         if (svc != null && activeDisplayId > 0) {
                             bgExecutor.execute {
@@ -319,7 +469,7 @@ class StretchActivity : AppCompatActivity(), TextureView.SurfaceTextureListener 
                             }
                         }
                     }
-                    1 -> {
+                    2 -> {
                         val svc = rootService
                         if (svc != null && activeDisplayId > 0) {
                             try {
@@ -328,13 +478,170 @@ class StretchActivity : AppCompatActivity(), TextureView.SurfaceTextureListener 
                             }
                         }
                     }
-                    2 -> {
-                        cleanupAndExit()
-                    }
+                    3 -> cleanupAndExit()
                 }
             }
             .setNegativeButton("Lanjut Main") { _, _ -> hideSystemBars() }
             .setOnDismissListener { hideSystemBars() }
+            .show()
+    }
+
+    private fun showLiveCalibrationDialog() {
+        val pad = dpToPx(16)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, dpToPx(10), pad, dpToPx(10))
+        }
+
+        val tvX = TextView(this).apply {
+            text = String.format(Locale.US, "Sensitivitas X (Horizontal): %.2fx", sensX)
+            setTextColor(0xFFFFFFFF.toInt())
+        }
+        val sbX = SeekBar(this).apply {
+            max = 170
+            progress = ((sensX - 0.30f) * 100f).roundToInt().coerceIn(0, 170)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    sensX = 0.30f + (p / 100f)
+                    tvX.text = String.format(Locale.US, "Sensitivitas X (Horizontal): %.2fx", sensX)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+
+        val tvY = TextView(this).apply {
+            text = String.format(Locale.US, "Sensitivitas Y (Vertikal / Recoil): %.2fx", sensY)
+            setTextColor(0xFFFFFFFF.toInt())
+            setPadding(0, dpToPx(8), 0, 0)
+        }
+        val sbY = SeekBar(this).apply {
+            max = 170
+            progress = ((sensY - 0.30f) * 100f).roundToInt().coerceIn(0, 170)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    sensY = 0.30f + (p / 100f)
+                    tvY.text = String.format(Locale.US, "Sensitivitas Y (Vertikal / Recoil): %.2fx", sensY)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dpToPx(6), 0, dpToPx(6))
+        }
+        val btnAuto = Button(this).apply {
+            text = "Auto 1:1 X/Y"
+            setOnClickListener {
+                val viewW = textureView.width.toFloat().coerceAtLeast(1f)
+                val viewH = textureView.height.toFloat().coerceAtLeast(1f)
+                val ratioY = ((virtWidth / viewW) / (virtHeight / viewH)).coerceIn(0.30f, 2.00f)
+                sensX = 1.00f
+                sensY = ratioY
+                sbX.progress = ((sensX - 0.30f) * 100f).roundToInt().coerceIn(0, 170)
+                sbY.progress = ((sensY - 0.30f) * 100f).roundToInt().coerceIn(0, 170)
+            }
+        }
+        val btnReset = Button(this).apply {
+            text = "Reset 1.00x"
+            setOnClickListener {
+                sensX = 1.00f
+                sensY = 1.00f
+                sbX.progress = 70
+                sbY.progress = 70
+            }
+        }
+        quickRow.addView(btnAuto, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        quickRow.addView(btnReset, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        val cbRightOnly = CheckBox(this).apply {
+            text = "Hanya Area Kanan (Jaga Joystick Kiri 1:1)"
+            isChecked = rightHalfOnly
+            setTextColor(0xFFE2E8F0.toInt())
+            setOnCheckedChangeListener { _, checked -> rightHalfOnly = checked }
+        }
+
+        val cbCrosshair = CheckBox(this).apply {
+            text = "Tampilkan Crosshair Dot Tengah"
+            isChecked = crosshairEnabled
+            setTextColor(0xFFE2E8F0.toInt())
+            setOnCheckedChangeListener { _, checked ->
+                crosshairEnabled = checked
+                applyCrosshairStyle()
+            }
+        }
+
+        val tvSize = TextView(this).apply {
+            text = "Ukuran Crosshair Dot: $crosshairSizeDp dp"
+            setTextColor(0xFFFFFFFF.toInt())
+            setPadding(0, dpToPx(6), 0, 0)
+        }
+        val sbSize = SeekBar(this).apply {
+            max = 10
+            progress = (crosshairSizeDp - 2).coerceIn(0, 10)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    crosshairSizeDp = p + 2
+                    tvSize.text = "Ukuran Crosshair Dot: $crosshairSizeDp dp"
+                    applyCrosshairStyle()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+
+        val colorRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dpToPx(6), 0, 0)
+        }
+        val colorChoices = listOf(
+            "Hj" to MainActivity.COLOR_GREEN,
+            "Mr" to MainActivity.COLOR_RED,
+            "Cy" to MainActivity.COLOR_CYAN,
+            "Kn" to MainActivity.COLOR_YELLOW,
+            "Pt" to MainActivity.COLOR_WHITE
+        )
+        for ((label, col) in colorChoices) {
+            val b = Button(this).apply {
+                text = label
+                setTextColor(col)
+                setOnClickListener {
+                    crosshairColor = col
+                    crosshairEnabled = true
+                    cbCrosshair.isChecked = true
+                    applyCrosshairStyle()
+                }
+            }
+            colorRow.addView(b, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+
+        container.addView(tvX)
+        container.addView(sbX)
+        container.addView(tvY)
+        container.addView(sbY)
+        container.addView(quickRow)
+        container.addView(cbRightOnly)
+        container.addView(cbCrosshair)
+        container.addView(tvSize)
+        container.addView(sbSize)
+        container.addView(colorRow)
+
+        val scroll = ScrollView(this).apply { addView(container) }
+
+        AlertDialog.Builder(this)
+            .setTitle("Kalibrasi Recoil & Crosshair")
+            .setView(scroll)
+            .setPositiveButton("Simpan & Lanjut Main") { _, _ ->
+                saveLivePrefs()
+                activePointers.clear()
+                hideSystemBars()
+            }
+            .setOnDismissListener {
+                saveLivePrefs()
+                hideSystemBars()
+            }
             .show()
     }
 
