@@ -1,0 +1,3 @@
+-keep class com.stretchlab.root.** { *; }
+-keep class android.hardware.display.** { *; }
+-keep class android.hardware.input.** { *; }
