@@ -51,15 +51,15 @@ class DisplayRootService : RootService() {
         override fun getAttributionTag(): String? = null
     }
 
-   override fun onAttach(base: Context): Context {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        try {
-            HiddenApiBypass.addHiddenApiExemptions("")
-        } catch (_: Throwable) {
+    override fun onAttach(base: Context): Context {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                HiddenApiBypass.addHiddenApiExemptions("")
+            } catch (_: Throwable) {
+            }
         }
+        return super.onAttach(base)
     }
-    return super.onAttach(base)
-}
 
     private fun ensureInputReflection() {
         if (inputInitDone) return
@@ -162,13 +162,11 @@ class DisplayRootService : RootService() {
                             return vd.display.displayId
                         } else {
                             vd?.release()
-                            errors.append("[$pkg|0x${Integer.toHexString(flags)}] returned null/displayId=0
-")
+                            errors.append("[$pkg|0x${Integer.toHexString(flags)}] returned null/displayId=0\n")
                         }
                     } catch (t: Throwable) {
                         val rootCause = t.cause ?: t
-                        errors.append("[$pkg|0x${Integer.toHexString(flags)}] ${rootCause.javaClass.simpleName}: ${rootCause.message}
-")
+                        errors.append("[$pkg|0x${Integer.toHexString(flags)}] ${rootCause.javaClass.simpleName}: ${rootCause.message}\n")
                     }
                 }
             }
