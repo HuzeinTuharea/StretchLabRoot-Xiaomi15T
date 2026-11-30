@@ -64,6 +64,13 @@
                 android:text="PUBG Global" />
 
             <com.google.android.material.chip.Chip
+                android:id="@+id/chipPubgCn"
+                style="@style/Widget.Material3.Chip.Filter"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="PUBG CN" />
+
+            <com.google.android.material.chip.Chip
                 android:id="@+id/chipPubgKr"
                 style="@style/Widget.Material3.Chip.Filter"
                 android:layout_width="wrap_content"
@@ -233,10 +240,183 @@
             android:id="@+id/switchStretch"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
+            android:layout_marginTop="14dp"
             android:checked="true"
             android:text="Full Stretch (Tarik penuh layar tanpa black bar)"
             android:textColor="#E2E8F0" />
+
+        <!-- BAGIAN KALIBRASI SENSITIVITAS X/Y -->
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:text="Kalibrasi Sensitivitas Sentuhan (Kontrol Recoil)"
+            android:textColor="#CBD5E1"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="#1A1F2E"
+            android:orientation="vertical"
+            android:padding="12dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnAutoSyncXY"
+                    android:layout_width="0dp"
+                    android:layout_height="40dp"
+                    android:layout_marginEnd="6dp"
+                    android:layout_weight="1"
+                    android:backgroundTint="#2563EB"
+                    android:text="Auto 1:1 (Samakan X/Y)"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp" />
+
+                <Button
+                    android:id="@+id/btnResetXY"
+                    android:layout_width="wrap_content"
+                    android:layout_height="40dp"
+                    android:backgroundTint="#334155"
+                    android:text="Reset 1.00x"
+                    android:textColor="#FFFFFF"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tvSensXValue"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="Sensitivitas X (Horizontal): 1.00x"
+                android:textColor="#E2E8F0"
+                android:textSize="13sp" />
+
+            <SeekBar
+                android:id="@+id/sbSensX"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:max="170"
+                android:progress="70" />
+
+            <TextView
+                android:id="@+id/tvSensYValue"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="Sensitivitas Y (Vertikal / Recoil): 1.00x"
+                android:textColor="#E2E8F0"
+                android:textSize="13sp" />
+
+            <SeekBar
+                android:id="@+id/sbSensY"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:max="170"
+                android:progress="70" />
+
+            <com.google.android.material.switchmaterial.SwitchMaterial
+                android:id="@+id/switchRightHalfOnly"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:checked="true"
+                android:text="Hanya Area Kanan (Jaga Joystick Kiri 1:1)"
+                android:textColor="#CBD5E1"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <!-- BAGIAN CROSSHAIR DOT TENGAH -->
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:text="Crosshair Dot Tengah"
+            android:textColor="#CBD5E1"
+            android:textSize="14sp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="#1A1F2E"
+            android:orientation="vertical"
+            android:padding="12dp">
+
+            <com.google.android.material.switchmaterial.SwitchMaterial
+                android:id="@+id/switchCrosshair"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:checked="false"
+                android:text="Aktifkan Crosshair Dot Tengah"
+                android:textColor="#E2E8F0" />
+
+            <TextView
+                android:id="@+id/tvCrosshairSizeValue"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="Ukuran Dot: 4 dp"
+                android:textColor="#E2E8F0"
+                android:textSize="13sp" />
+
+            <SeekBar
+                android:id="@+id/sbCrosshairSize"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:max="10"
+                android:progress="2" />
+
+            <com.google.android.material.chip.ChipGroup
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                app:singleSelection="true">
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipColorGreen"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:checked="true"
+                    android:text="Hijau" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipColorRed"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Merah" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipColorCyan"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Cyan" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipColorYellow"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Kuning" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipColorWhite"
+                    style="@style/Widget.Material3.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Putih" />
+            </com.google.android.material.chip.ChipGroup>
+        </LinearLayout>
 
         <Button
             android:id="@+id/btnLaunch"
@@ -252,8 +432,8 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:text="Catatan KernelSU: Berikan izin Superuser ke aplikasi ini di KernelSU Manager terlebih dahulu. Saat game berjalan, tap tombol kecil di bagian atas tengah layar untuk menu kontrol / keluar."
+            android:layout_marginTop="14dp"
+            android:text="Tips: Sensitivitas X/Y dan Crosshair juga bisa diubah langsung saat berada di Training Ground melalui tombol • MENU • di atas tengah layar."
             android:textColor="#64748B"
             android:textSize="12sp" />
 
