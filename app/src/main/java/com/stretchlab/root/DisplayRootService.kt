@@ -2,6 +2,7 @@ package com.stretchlab.root
 
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.os.Build
