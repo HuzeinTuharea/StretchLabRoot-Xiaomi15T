@@ -51,15 +51,15 @@ class DisplayRootService : RootService() {
         override fun getAttributionTag(): String? = null
     }
 
-    override fun onAttach(base: Context) {
-        super.onAttach(base)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            try {
-                HiddenApiBypass.addHiddenApiExemptions("")
-            } catch (_: Throwable) {
-            }
+   override fun onAttach(base: Context): Context {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        try {
+            HiddenApiBypass.addHiddenApiExemptions("")
+        } catch (_: Throwable) {
         }
     }
+    return super.onAttach(base)
+}
 
     private fun ensureInputReflection() {
         if (inputInitDone) return
