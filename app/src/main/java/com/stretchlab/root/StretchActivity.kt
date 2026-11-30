@@ -213,9 +213,7 @@ class StretchActivity : AppCompatActivity(), TextureView.SurfaceTextureListener 
                     sessionStarted = false
                     runOnUiThread {
                         tvOverlayStatus.visibility = View.VISIBLE
-                        tvOverlayStatus.text = "GAGAL MEMBUAT VIRTUAL DISPLAY:
-
-$err"
+                        tvOverlayStatus.text = "GAGAL MEMBUAT VIRTUAL DISPLAY:\n\n$err"
                     }
                     return@execute
                 }
@@ -232,10 +230,7 @@ $err"
                     } else {
                         val err = svc.lastError ?: "Cek apakah package $targetPackage terinstall."
                         tvOverlayStatus.visibility = View.VISIBLE
-                        tvOverlayStatus.text = "Display #$id aktif, tapi gagal launch $targetPackage:
-$err
-
-Tap tombol menu di atas untuk coba lagi."
+                        tvOverlayStatus.text = "Display #$id aktif, tapi gagal launch $targetPackage:\n$err\n\nTap tombol menu di atas untuk coba lagi."
                     }
                 }
             } catch (t: Throwable) {
