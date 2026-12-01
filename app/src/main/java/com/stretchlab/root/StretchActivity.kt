@@ -14,6 +14,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.Process
+import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.InputDevice
@@ -25,6 +26,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -72,6 +74,7 @@ class StretchActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var surfaceView: SurfaceView
+    private lateinit var espOverlayView: EspOverlayView
     private lateinit var viewCrosshairDot: View
     private lateinit var tvOverlayStatus: TextView
     private lateinit var btnControlPill: TextView
@@ -90,12 +93,33 @@ class StretchActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var crosshairColor = MainActivity.COLOR_GREEN
     private var lock120Hz = true
 
-    // Pre-allocated arrays to eliminate per-touch GC churn
+    // Konfigurasi ESP (tersimpan per package)
+    @Volatile
+    private var espEnabled = false
+    @Volatile
+    private var espOffsets = longArrayOf(
+        0x0L,     // [0] GWorld
+        0x0L,     // [1] ViewWorld / GMatrix
+        0x20L,    // [2] ViewMatrix Chain 1 (0 jika skip)
+        0x200L,   // [3] ViewMatrix Chain 2 (offset ke float[16])
+        0x30L,    // [4] PersistentLevel
+        0xA0L,    // [5] ActorArray
+        0x1B0L,   // [6] RootComponent
+        0x160L,   // [7] RelativeLocation
+        0xDB8L,   // [8] Health
+        0xDBCL,   // [9] MaxHealth
+        0x8F8L,   // [10] TeamID
+        0x914L,   // [11] bIsAI / Bot (0 jika skip)
+        -1L       // [12] Filter TeamID sendiri (-1 = semua)
+    )
+    @Volatile
+    private var espRunning = false
+    private var espThread: Thread? = null
+
     private val activePointers = HashMap<Int, PointerState>(MAX_POINTERS)
     private val tempProps = Array(MAX_POINTERS) { MotionEvent.PointerProperties() }
     private val tempCoords = Array(MAX_POINTERS) { MotionEvent.PointerCoords() }
 
-    // Zero-backlog touch dispatcher (coalesces stale ACTION_MOVE)
     private val touchLock = ReentrantLock()
     private val touchCondition = touchLock.newCondition()
     private val discreteQueue = ArrayDeque<MotionEvent>()
@@ -156,11 +180,14 @@ class StretchActivity : AppCompatActivity(), SurfaceHolder.Callback {
         lock120Hz = getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_LOCK_120HZ, true)
 
+        loadEspOffsetsForPackage()
+
         setupFullscreenWindow()
         setContentView(R.layout.activity_stretch)
 
         rootContainer = findViewById(R.id.rootContainer)
         surfaceView = findViewById(R.id.surfaceView)
+        espOverlayView = findViewById(R.id.espOverlayView)
         viewCrosshairDot = findViewById(R.id.viewCrosshairDot)
         tvOverlayStatus = findViewById(R.id.tvOverlayStatus)
         btnControlPill = findViewById(R.id.btnControlPill)
@@ -204,6 +231,72 @@ class StretchActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val svcIntent = Intent(this, DisplayRootService::class.java)
         RootService.bind(svcIntent, serviceConnection)
         isBound = true
+    }
+
+    private fun loadEspOffsetsForPackage() {
+        val prefs = getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+        val saved = prefs.getString("esp_offsets_$targetPackage", null) ?: return
+        val parts = saved.split(",")
+        if (parts.size == espOffsets.size) {
+            val parsed = LongArray(espOffsets.size)
+            for (i in parts.indices) {
+                parsed[i] = parts[i].toLongOrNull() ?: espOffsets[i]
+            }
+            espOffsets = parsed
+        }
+    }
+
+    private fun saveEspOffsetsForPackage() {
+        val prefs = getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
+        val serialized = espOffsets.joinToString(",")
+        prefs.edit().putString("esp_offsets_$targetPackage", serialized).apply()
+    }
+
+    private fun startEspLoop() {
+        stopEspLoop()
+        espEnabled = true
+        espOverlayView.espEnabled = true
+        espRunning = true
+        espThread = Thread({
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            } catch (_: Throwable) {
+            }
+            while (espRunning && espEnabled) {
+                val startMs = System.currentTimeMillis()
+                val svc = rootService
+                if (svc != null && activeDisplayId > 0) {
+                    try {
+                        val frame = svc.readEspFrame(targetPackage, espOffsets)
+                        espOverlayView.updateFrame(frame)
+                    } catch (_: Throwable) {
+                    }
+                }
+                val elapsed = System.currentTimeMillis() - startMs
+                val sleepMs = (33L - elapsed).coerceAtLeast(8L) // ~30Hz agar CPU tetap adem
+                try {
+                    Thread.sleep(sleepMs)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }, "StretchEspPoller").apply { start() }
+    }
+
+    private fun stopEspLoop() {
+        espRunning = false
+        espEnabled = false
+        espThread?.interrupt()
+        espThread = null
+        espOverlayView.espEnabled = false
+        espOverlayView.clear()
+        val svc = rootService
+        bgExecutor.execute {
+            try {
+                svc?.closeEspReader()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private fun startTouchDispatcher() {
@@ -311,7 +404,8 @@ class StretchActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val tempTenths = batt?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
             if (tempTenths > 0) {
                 val tempC = tempTenths / 10f
-                btnControlPill.text = String.format(Locale.US, "• MENU • %.1f°C", tempC)
+                val espTag = if (espEnabled) " [ESP]" else ""
+                btnControlPill.text = String.format(Locale.US, "• MENU • %.1f°C%s", tempC, espTag)
                 btnControlPill.setTextColor(
                     when {
                         tempC >= 42.0f -> 0xFFF87171.toInt()
@@ -418,23 +512,34 @@ class StretchActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val containerH = rootContainer.height
         if (containerW <= 0 || containerH <= 0) return
 
-        val params = surfaceView.layoutParams as FrameLayout.LayoutParams
+        val sParams = surfaceView.layoutParams as FrameLayout.LayoutParams
+        val eParams = espOverlayView.layoutParams as FrameLayout.LayoutParams
         if (fullStretch) {
-            params.width = FrameLayout.LayoutParams.MATCH_PARENT
-            params.height = FrameLayout.LayoutParams.MATCH_PARENT
+            sParams.width = FrameLayout.LayoutParams.MATCH_PARENT
+            sParams.height = FrameLayout.LayoutParams.MATCH_PARENT
+            eParams.width = FrameLayout.LayoutParams.MATCH_PARENT
+            eParams.height = FrameLayout.LayoutParams.MATCH_PARENT
         } else {
             val targetRatio = virtWidth.toFloat() / virtHeight.toFloat()
             val containerRatio = containerW.toFloat() / containerH.toFloat()
+            val w: Int
+            val h: Int
             if (containerRatio > targetRatio) {
-                params.height = containerH
-                params.width = (containerH * targetRatio).toInt()
+                h = containerH
+                w = (containerH * targetRatio).toInt()
             } else {
-                params.width = containerW
-                params.height = (containerW / targetRatio).toInt()
+                w = containerW
+                h = (containerW / targetRatio).toInt()
             }
-            params.gravity = Gravity.CENTER
+            sParams.width = w
+            sParams.height = h
+            sParams.gravity = Gravity.CENTER
+            eParams.width = w
+            eParams.height = h
+            eParams.gravity = Gravity.CENTER
         }
-        surfaceView.layoutParams = params
+        surfaceView.layoutParams = sParams
+        espOverlayView.layoutParams = eParams
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
@@ -462,7 +567,6 @@ class StretchActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        // Fixed size already applied in surfaceCreated
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -644,7 +748,9 @@ class StretchActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun showControlDialog() {
+        val espLabel = if (espEnabled) "ESP Visual & Offset Config [ON]" else "ESP Visual & Offset Config [OFF]"
         val items = arrayOf(
+            espLabel,
             "Kalibrasi Recoil X/Y, 120Hz & Crosshair (Live)",
             "Launch / Fokus Ulang Game ($targetPackage)",
             "Kirim Tombol Back ke Game",
@@ -654,8 +760,9 @@ class StretchActivity : AppCompatActivity(), SurfaceHolder.Callback {
             .setTitle("StretchLab (${virtWidth}x${virtHeight} | X:${String.format(Locale.US, "%.2f", sensX)} Y:${String.format(Locale.US, "%.2f", sensY)})")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> showLiveCalibrationDialog()
-                    1 -> {
+                    0 -> showEspConfigDialog()
+                    1 -> showLiveCalibrationDialog()
+                    2 -> {
                         val svc = rootService
                         if (svc != null && activeDisplayId > 0) {
                             bgExecutor.execute {
@@ -670,7 +777,7 @@ class StretchActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             }
                         }
                     }
-                    2 -> {
+                    3 -> {
                         val svc = rootService
                         if (svc != null && activeDisplayId > 0) {
                             try {
@@ -679,11 +786,138 @@ class StretchActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             }
                         }
                     }
-                    3 -> cleanupAndExit()
+                    4 -> cleanupAndExit()
                 }
             }
             .setNegativeButton("Lanjut Main") { _, _ -> hideSystemBars() }
             .setOnDismissListener { hideSystemBars() }
+            .show()
+    }
+
+    private fun parseHexOrDec(text: String, fallback: Long): Long {
+        val t = text.trim()
+        if (t.isEmpty()) return fallback
+        return if (t.startsWith("0x", true)) {
+            t.substring(2).toLongOrNull(16) ?: fallback
+        } else {
+            t.toLongOrNull(16) ?: t.toLongOrNull() ?: fallback
+        }
+    }
+
+    private fun showEspConfigDialog() {
+        val pad = dpToPx(14)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, dpToPx(8), pad, dpToPx(8))
+        }
+
+        val cbEnable = CheckBox(this).apply {
+            text = "Aktifkan External Read-Only ESP"
+            isChecked = espEnabled
+            setTextColor(0xFF4ADE80.toInt())
+        }
+        val cbBox = CheckBox(this).apply {
+            text = "Tampilkan 2D Box (Merah=Player, Cyan=Bot)"
+            isChecked = espOverlayView.drawBox
+            setTextColor(0xFFE2E8F0.toInt())
+        }
+        val cbLine = CheckBox(this).apply {
+            text = "Tampilkan Garis Snapline Atas"
+            isChecked = espOverlayView.drawLine
+            setTextColor(0xFFE2E8F0.toInt())
+        }
+        val cbHp = CheckBox(this).apply {
+            text = "Tampilkan Health Bar & Jarak (m)"
+            isChecked = espOverlayView.drawHealth
+            setTextColor(0xFFE2E8F0.toInt())
+        }
+        val cbDebug = CheckBox(this).apply {
+            text = "Tampilkan Status Debug (Kiri Atas)"
+            isChecked = espOverlayView.showDebugStatus
+            setTextColor(0xFF94A3B8.toInt())
+        }
+
+        container.addView(cbEnable)
+        container.addView(cbBox)
+        container.addView(cbLine)
+        container.addView(cbHp)
+        container.addView(cbDebug)
+
+        val info = TextView(this).apply {
+            text = "\nOffset Hex ($targetPackage — relatif libUE4.so):"
+            setTextColor(0xFFFACC15.toInt())
+            textSize = 12f
+        }
+        container.addView(info)
+
+        val labels = arrayOf(
+            "GWorld (Hex, misal 0xA1B2C30)",
+            "ViewWorld / GMatrix (Hex)",
+            "ViewMatrix Chain 1 (Hex, 0=skip)",
+            "ViewMatrix Chain 2 (Hex, misal 0x200)",
+            "PersistentLevel (Hex, default 0x30)",
+            "ActorArray (Hex, default 0xA0)",
+            "RootComponent (Hex, misal 0x1B0)",
+            "RelativeLocation (Hex, misal 0x160)",
+            "Health (Hex)",
+            "MaxHealth (Hex)",
+            "TeamID (Hex)",
+            "bIsAI / Bot (Hex, 0=skip)",
+            "TeamID Sendiri (Desimal, -1=semua)"
+        )
+
+        val fields = Array(labels.size) { i ->
+            val tv = TextView(this).apply {
+                text = labels[i]
+                setTextColor(0xFFCBD5E1.toInt())
+                textSize = 11f
+                setPadding(0, dpToPx(6), 0, 0)
+            }
+            val et = EditText(this).apply {
+                setTextColor(0xFFFFFFFF.toInt())
+                inputType = InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                setText(
+                    if (i == 12) espOffsets[i].toString()
+                    else "0x" + espOffsets[i].toString(16).uppercase(Locale.US)
+                )
+            }
+            container.addView(tv)
+            container.addView(et)
+            et
+        }
+
+        val scroll = ScrollView(this).apply { addView(container) }
+
+        AlertDialog.Builder(this)
+            .setTitle("ESP Visual & Offset ($targetPackage)")
+            .setView(scroll)
+            .setPositiveButton("Terapkan") { _, _ ->
+                val updated = LongArray(espOffsets.size)
+                for (i in updated.indices) {
+                    updated[i] = if (i == 12) {
+                        fields[i].text.toString().trim().toLongOrNull() ?: -1L
+                    } else {
+                        parseHexOrDec(fields[i].text.toString(), espOffsets[i])
+                    }
+                }
+                espOffsets = updated
+                saveEspOffsetsForPackage()
+
+                espOverlayView.drawBox = cbBox.isChecked
+                espOverlayView.drawLine = cbLine.isChecked
+                espOverlayView.drawHealth = cbHp.isChecked
+                espOverlayView.drawDist = cbHp.isChecked
+                espOverlayView.showDebugStatus = cbDebug.isChecked
+
+                if (cbEnable.isChecked) {
+                    startEspLoop()
+                } else {
+                    stopEspLoop()
+                }
+                updateBatteryTempPill()
+                hideSystemBars()
+            }
+            .setNegativeButton("Batal") { _, _ -> hideSystemBars() }
             .show()
     }
 
@@ -864,6 +1098,7 @@ class StretchActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun cleanupAndExit() {
+        stopEspLoop()
         val svc = rootService
         bgExecutor.execute {
             try {
@@ -878,6 +1113,7 @@ class StretchActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         tempHandler.removeCallbacksAndMessages(null)
+        stopEspLoop()
         stopTouchDispatcher()
         try {
             rootService?.destroyVirtualDisplay()
