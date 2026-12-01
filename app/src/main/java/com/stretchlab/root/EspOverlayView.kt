@@ -111,9 +111,11 @@ class EspOverlayView @JvmOverloads constructor(
 
         if (showDebugStatus) {
             val statusStr = when (status) {
-                EspMemoryReader.STATUS_OK ->
-                    if (val19 > 0.5f) "ESP AUTO AKTIF | Target: $val18 (A:$val17)"
-                    else "ESP MANUAL AKTIF | Target: $val18"
+                EspMemoryReader.STATUS_OK -> when {
+                    val19 >= 1.5f -> "ESP AKTIF | Musuh: $val18 | Filter Tim: ON"
+                    val19 >= 0.5f -> "ESP AKTIF | Musuh: $val18 | Filter Tim: WAIT"
+                    else -> "ESP MANUAL | Musuh: $val18"
+                }
                 EspMemoryReader.STATUS_NO_PID -> "ESP: Menunggu proses game..."
                 EspMemoryReader.STATUS_NO_LIBUE4 -> "ESP: libUE4.so belum termuat"
                 EspMemoryReader.STATUS_MEM_DENIED -> "ESP: Akses /proc/mem ditolak kernel"
@@ -156,7 +158,7 @@ class EspOverlayView @JvmOverloads constructor(
             val headY = projTmp[1]
             val depthCm = projTmp[2]
 
-            if (depthCm < 180f || depthCm > 55000f) continue
+            if (depthCm < 150f || depthCm > 55000f) continue
 
             if (!worldToScreen(data, wx, wy, wz - 88f, vw, vh, projTmp)) continue
             val footY = projTmp[1]
