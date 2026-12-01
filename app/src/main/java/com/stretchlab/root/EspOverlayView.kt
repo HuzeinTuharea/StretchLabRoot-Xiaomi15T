@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.util.AttributeSet
 import android.view.View
+import java.util.Locale
 
 class EspOverlayView @JvmOverloads constructor(
     context: Context,
@@ -30,7 +31,6 @@ class EspOverlayView @JvmOverloads constructor(
 
     private val density = resources.displayMetrics.density
 
-    // Siluet tubuh warna kuning (isi transparan + garis tepi kuning terang)
     private val bodyFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(85, 255, 230, 0)
         style = Paint.Style.FILL
@@ -43,12 +43,12 @@ class EspOverlayView @JvmOverloads constructor(
     }
 
     private val statusBgPaint = Paint().apply {
-        color = Color.argb(165, 15, 17, 23)
+        color = Color.argb(175, 15, 17, 23)
         style = Paint.Style.FILL
     }
 
     private val statusTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(235, 255, 238, 88)
+        color = Color.argb(240, 255, 238, 88)
         textSize = 10f * density
         textAlign = Paint.Align.LEFT
     }
@@ -97,23 +97,28 @@ class EspOverlayView @JvmOverloads constructor(
         if (vw <= 0f || vh <= 0f) return
 
         val status = data[16]
-        val scannedActors = data[17].toInt()
-        val enemyCount = data[18].toInt()
-        val isAuto = data[19] > 0.5f
+        val val17 = data[17].toInt()
+        val val18 = data[18].toInt()
+        val val19 = data[19]
 
         if (showDebugStatus) {
             val statusStr = when (status) {
                 EspMemoryReader.STATUS_OK ->
-                    if (isAuto) "ESP AUTO AKTIF | Target: $enemyCount"
-                    else "ESP MANUAL AKTIF | Target: $enemyCount"
+                    if (val19 > 0.5f) "ESP AUTO AKTIF | Target: $val18"
+                    else "ESP MANUAL AKTIF | Target: $val18"
                 EspMemoryReader.STATUS_NO_PID -> "ESP: Menunggu proses game..."
                 EspMemoryReader.STATUS_NO_LIBUE4 -> "ESP: libUE4.so belum termuat"
                 EspMemoryReader.STATUS_MEM_DENIED -> "ESP: Akses /proc/mem ditolak kernel"
-                EspMemoryReader.STATUS_SCANNING -> "ESP: Memindai ulang RAM..."
+                EspMemoryReader.STATUS_MEM_BLOCKED -> "ESP: Bacaan libUE4 diblokir ACE/kernel"
+                EspMemoryReader.STATUS_SCANNING -> {
+                    val wOk = if ((val18 and 1) != 0) "OK" else "..."
+                    val mOk = if ((val18 and 2) != 0) "OK" else "..."
+                    String.format(Locale.US, "ESP Scan %d%% (%.1fMB) | W:%s M:%s", val17, val19, wOk, mOk)
+                }
                 EspMemoryReader.STATUS_AUTO_FAILED -> {
-                    val wOk = if (scannedActors > 0) "OK" else "FAIL"
-                    val mOk = if (enemyCount > 0) "OK" else "FAIL"
-                    "ESP Auto gagal (World:$wOk Matrix:$mOk) — kemungkinan terenkripsi"
+                    val wOk = if (val17 > 0) "OK" else "FAIL"
+                    val mOk = if (val18 > 0) "OK" else "FAIL"
+                    String.format(Locale.US, "ESP 100%% Gagal (%.1fMB) | W:%s M:%s", val19, wOk, mOk)
                 }
                 EspMemoryReader.STATUS_BAD_MATRIX -> "ESP: Offset ViewWorld salah"
                 else -> "ESP: Offset GWorld salah"
@@ -132,9 +137,9 @@ class EspOverlayView @JvmOverloads constructor(
             canvas.drawText(statusStr, 10f * density + pad, 18.5f * density, statusTextPaint)
         }
 
-        if (status != EspMemoryReader.STATUS_OK || enemyCount <= 0) return
+        if (status != EspMemoryReader.STATUS_OK || val18 <= 0) return
 
-        val maxEntries = ((data.size - 20) / 6).coerceAtMost(enemyCount)
+        val maxEntries = ((data.size - 20) / 6).coerceAtMost(val18)
 
         for (i in 0 until maxEntries) {
             val idx = 20 + i * 6
@@ -147,7 +152,6 @@ class EspOverlayView @JvmOverloads constructor(
             val headY = projTmp[1]
             val depthCm = projTmp[2]
 
-            // Abaikan karakter sendiri (< 1.8m) dan objek terlalu jauh (> 550m)
             if (depthCm < 180f || depthCm > 55000f) continue
 
             if (!worldToScreen(data, wx, wy, wz - 88f, vw, vh, projTmp)) continue
@@ -160,17 +164,14 @@ class EspOverlayView @JvmOverloads constructor(
 
             if (right < -40f || left > vw + 40f || footY < -40f || headY > vh + 40f) continue
 
-            // Proporsi siluet tubuh kuning: lingkaran kepala + badan membulat
             val headRadius = (totalH * 0.11f).coerceAtLeast(2.5f * density)
             val headCy = headY + headRadius
             val torsoTop = headY + headRadius * 2.15f
             val cornerR = bodyW * 0.35f
 
-            // Kepala kuning
             canvas.drawCircle(headX, headCy, headRadius, bodyFillPaint)
             canvas.drawCircle(headX, headCy, headRadius, bodyStrokePaint)
 
-            // Badan + kaki kuning
             if (footY > torsoTop + 2f) {
                 canvas.drawRoundRect(left, torsoTop, right, footY, cornerR, cornerR, bodyFillPaint)
                 canvas.drawRoundRect(left, torsoTop, right, footY, cornerR, cornerR, bodyStrokePaint)
