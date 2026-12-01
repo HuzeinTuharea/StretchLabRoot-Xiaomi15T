@@ -20,48 +20,26 @@ class EspOverlayView @JvmOverloads constructor(
     @Volatile
     var drawBox: Boolean = true
     @Volatile
-    var drawLine: Boolean = true
+    var drawLine: Boolean = false
     @Volatile
-    var drawHealth: Boolean = true
+    var drawHealth: Boolean = false
     @Volatile
-    var drawDist: Boolean = true
+    var drawDist: Boolean = false
     @Volatile
     var showDebugStatus: Boolean = true
 
     private val density = resources.displayMetrics.density
 
-    private val playerBoxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(230, 255, 59, 48)
-        style = Paint.Style.STROKE
-        strokeWidth = 1.6f * density
-    }
-
-    private val botBoxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(230, 0, 229, 255)
-        style = Paint.Style.STROKE
-        strokeWidth = 1.4f * density
-    }
-
-    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(140, 255, 255, 255)
-        style = Paint.Style.STROKE
-        strokeWidth = 1.0f * density
-    }
-
-    private val hpBgPaint = Paint().apply {
-        color = Color.argb(180, 0, 0, 0)
+    // Siluet tubuh warna kuning (isi transparan + garis tepi kuning terang)
+    private val bodyFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(85, 255, 230, 0)
         style = Paint.Style.FILL
     }
 
-    private val hpFgPaint = Paint().apply {
-        style = Paint.Style.FILL
-    }
-
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        textSize = 10.5f * density
-        textAlign = Paint.Align.CENTER
-        setShadowLayer(2f * density, 0f, 0f, Color.BLACK)
+    private val bodyStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(245, 255, 238, 0)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.7f * density
     }
 
     private val statusBgPaint = Paint().apply {
@@ -70,7 +48,7 @@ class EspOverlayView @JvmOverloads constructor(
     }
 
     private val statusTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(235, 226, 232, 240)
+        color = Color.argb(235, 255, 238, 88)
         textSize = 10f * density
         textAlign = Paint.Align.LEFT
     }
@@ -121,15 +99,24 @@ class EspOverlayView @JvmOverloads constructor(
         val status = data[16]
         val scannedActors = data[17].toInt()
         val enemyCount = data[18].toInt()
+        val isAuto = data[19] > 0.5f
 
         if (showDebugStatus) {
             val statusStr = when (status) {
-                EspMemoryReader.STATUS_OK -> "ESP AKTIF | Musuh: $enemyCount (Scan: $scannedActors)"
+                EspMemoryReader.STATUS_OK ->
+                    if (isAuto) "ESP AUTO AKTIF | Target: $enemyCount"
+                    else "ESP MANUAL AKTIF | Target: $enemyCount"
                 EspMemoryReader.STATUS_NO_PID -> "ESP: Menunggu proses game..."
                 EspMemoryReader.STATUS_NO_LIBUE4 -> "ESP: libUE4.so belum termuat"
-                EspMemoryReader.STATUS_MEM_DENIED -> "ESP: Akses /proc/mem ditolak"
-                EspMemoryReader.STATUS_BAD_MATRIX -> "ESP: Offset ViewWorld/Matrix salah"
-                else -> "ESP: Offset GWorld/Actors belum cocok"
+                EspMemoryReader.STATUS_MEM_DENIED -> "ESP: Akses /proc/mem ditolak kernel"
+                EspMemoryReader.STATUS_SCANNING -> "ESP: Memindai ulang RAM..."
+                EspMemoryReader.STATUS_AUTO_FAILED -> {
+                    val wOk = if (scannedActors > 0) "OK" else "FAIL"
+                    val mOk = if (enemyCount > 0) "OK" else "FAIL"
+                    "ESP Auto gagal (World:$wOk Matrix:$mOk) — kemungkinan terenkripsi"
+                }
+                EspMemoryReader.STATUS_BAD_MATRIX -> "ESP: Offset ViewWorld salah"
+                else -> "ESP: Offset GWorld salah"
             }
             val pad = 6f * density
             val tw = statusTextPaint.measureText(statusStr)
@@ -147,8 +134,6 @@ class EspOverlayView @JvmOverloads constructor(
 
         if (status != EspMemoryReader.STATUS_OK || enemyCount <= 0) return
 
-        val topCenterX = vw * 0.5f
-        val barWidth = 3f * density
         val maxEntries = ((data.size - 20) / 6).coerceAtMost(enemyCount)
 
         for (i in 0 until maxEntries) {
@@ -156,56 +141,39 @@ class EspOverlayView @JvmOverloads constructor(
             val wx = data[idx]
             val wy = data[idx + 1]
             val wz = data[idx + 2]
-            val hp = data[idx + 3]
-            val maxHp = data[idx + 4].coerceAtLeast(1f)
-            val isBot = data[idx + 5] > 0.5f
 
-            if (!worldToScreen(data, wx, wy, wz + 75f, vw, vh, projTmp)) continue
+            if (!worldToScreen(data, wx, wy, wz + 78f, vw, vh, projTmp)) continue
             val headX = projTmp[0]
             val headY = projTmp[1]
             val depthCm = projTmp[2]
 
-            // Skip diri sendiri (jarak < 1.8m dari kamera)
-            if (depthCm < 180f || depthCm > 60000f) continue
+            // Abaikan karakter sendiri (< 1.8m) dan objek terlalu jauh (> 550m)
+            if (depthCm < 180f || depthCm > 55000f) continue
 
-            if (!worldToScreen(data, wx, wy, wz - 85f, vw, vh, projTmp)) continue
+            if (!worldToScreen(data, wx, wy, wz - 88f, vw, vh, projTmp)) continue
             val footY = projTmp[1]
 
-            val boxH = (footY - headY).coerceIn(10f * density, vh * 0.85f)
-            val boxW = boxH * 0.52f
-            val left = headX - boxW * 0.5f
-            val right = headX + boxW * 0.5f
-            val top = headY
-            val bottom = headY + boxH
+            val totalH = (footY - headY).coerceIn(10f * density, vh * 0.85f)
+            val bodyW = totalH * 0.42f
+            val left = headX - bodyW * 0.5f
+            val right = headX + bodyW * 0.5f
 
-            if (right < -50f || left > vw + 50f || bottom < -50f || top > vh + 50f) continue
+            if (right < -40f || left > vw + 40f || footY < -40f || headY > vh + 40f) continue
 
-            if (drawLine) {
-                canvas.drawLine(topCenterX, 0f, headX, top, linePaint)
-            }
+            // Proporsi siluet tubuh kuning: lingkaran kepala + badan membulat
+            val headRadius = (totalH * 0.11f).coerceAtLeast(2.5f * density)
+            val headCy = headY + headRadius
+            val torsoTop = headY + headRadius * 2.15f
+            val cornerR = bodyW * 0.35f
 
-            if (drawBox) {
-                canvas.drawRect(left, top, right, bottom, if (isBot) botBoxPaint else playerBoxPaint)
-            }
+            // Kepala kuning
+            canvas.drawCircle(headX, headCy, headRadius, bodyFillPaint)
+            canvas.drawCircle(headX, headCy, headRadius, bodyStrokePaint)
 
-            if (drawHealth) {
-                val ratio = (hp / maxHp).coerceIn(0f, 1f)
-                val barLeft = left - barWidth - 2f * density
-                val barRight = left - 2f * density
-                canvas.drawRect(barLeft, top, barRight, bottom, hpBgPaint)
-                hpFgPaint.color = when {
-                    ratio > 0.6f -> Color.rgb(74, 222, 128)
-                    ratio > 0.3f -> Color.rgb(250, 204, 21)
-                    else -> Color.rgb(248, 113, 113)
-                }
-                val filledTop = bottom - (boxH * ratio)
-                canvas.drawRect(barLeft, filledTop, barRight, bottom, hpFgPaint)
-            }
-
-            if (drawDist) {
-                val distM = (depthCm / 100f).toInt()
-                val label = if (isBot) "[BOT] ${distM}m" else "${distM}m"
-                canvas.drawText(label, headX, top - 4f * density, textPaint)
+            // Badan + kaki kuning
+            if (footY > torsoTop + 2f) {
+                canvas.drawRoundRect(left, torsoTop, right, footY, cornerR, cornerR, bodyFillPaint)
+                canvas.drawRoundRect(left, torsoTop, right, footY, cornerR, cornerR, bodyStrokePaint)
             }
         }
     }
