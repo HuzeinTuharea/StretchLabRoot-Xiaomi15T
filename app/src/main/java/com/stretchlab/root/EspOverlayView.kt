@@ -116,8 +116,8 @@ class EspOverlayView @JvmOverloads constructor(
         if (showDebugStatus) {
             val statusStr = when (status) {
                 EspMemoryReader.STATUS_OK -> when {
-                    val19 >= 1.5f -> "ESP AKTIF | Musuh: $val18 | Filter Tim: ON"
-                    val19 >= 0.5f -> "ESP AKTIF | Musuh: $val18 | Filter Tim: WAIT"
+                    val19 >= 100.5f -> "ESP AKTIF | Musuh: $val18 | Tim:${(val19 - 100f).toInt()} (A:$val17)"
+                    val19 >= 0.5f -> "ESP AKTIF | Musuh: $val18 | Cek Tim... (A:$val17)"
                     else -> "ESP MANUAL | Musuh: $val18"
                 }
                 EspMemoryReader.STATUS_NO_PID -> "ESP: Menunggu proses game..."
@@ -162,7 +162,7 @@ class EspOverlayView @JvmOverloads constructor(
             val headY = projTmp[1]
             val depthCm = projTmp[2]
 
-            if (depthCm < 150f || depthCm > 55000f) continue
+            if (depthCm < 55f || depthCm > 55000f) continue
 
             if (!worldToScreen(data, wx, wy, wz - 88f, vw, vh, projTmp)) continue
             val footY = projTmp[1]
