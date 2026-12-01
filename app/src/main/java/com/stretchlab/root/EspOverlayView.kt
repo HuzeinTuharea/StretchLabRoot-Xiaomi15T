@@ -57,7 +57,11 @@ class EspOverlayView @JvmOverloads constructor(
 
     fun updateFrame(data: FloatArray?) {
         frameData = data
-        postInvalidate()
+        if (isAttachedToWindow) {
+            postInvalidateOnAnimation()
+        } else {
+            postInvalidate()
+        }
     }
 
     fun clear() {
