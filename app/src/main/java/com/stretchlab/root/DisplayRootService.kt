@@ -46,6 +46,7 @@ class DisplayRootService : RootService() {
     private var inputInitDone = false
 
     private val threadBoosted = ThreadLocal<Boolean>()
+    private val espReader = EspMemoryReader()
 
     private var refreshRateLocked = false
     private var origMinRefresh: String? = null
@@ -349,7 +350,21 @@ class DisplayRootService : RootService() {
             applyRefreshRateLockInternal(enable)
         }
 
+        override fun readEspFrame(packageName: String?, offsets: LongArray?): FloatArray? {
+            if (packageName.isNullOrBlank() || offsets == null) return null
+            return try {
+                espReader.readFrame(packageName, offsets)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        override fun closeEspReader() {
+            espReader.close()
+        }
+
         override fun destroyVirtualDisplay() {
+            espReader.close()
             applyRefreshRateLockInternal(false)
             try {
                 virtualDisplay?.release()
@@ -367,6 +382,7 @@ class DisplayRootService : RootService() {
     override fun onBind(intent: Intent): IBinder = binder
 
     override fun onUnbind(intent: Intent): Boolean {
+        espReader.close()
         applyRefreshRateLockInternal(false)
         try {
             virtualDisplay?.release()
@@ -377,6 +393,7 @@ class DisplayRootService : RootService() {
     }
 
     override fun onDestroy() {
+        espReader.close()
         applyRefreshRateLockInternal(false)
         try {
             virtualDisplay?.release()
