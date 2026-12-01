@@ -11,6 +11,8 @@ interface IDisplayRootService {
     void injectMotionEvent(in MotionEvent event, int displayId);
     oneway void injectBackKey(int displayId);
     void setRefreshRateLock(boolean enable);
+    float[] readEspFrame(String packageName, in long[] offsets);
+    void closeEspReader();
     void destroyVirtualDisplay();
     int getActiveDisplayId();
 }
