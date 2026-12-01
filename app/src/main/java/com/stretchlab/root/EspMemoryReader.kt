@@ -34,9 +34,10 @@ class EspMemoryReader {
         private const val FLOATS_PER_ENTITY = 6
         private const val SLICE_BUDGET_MS = 140L
         private const val RESCAN_COOLDOWN_MS = 8000L
-        private const val SWEEP_INTERVAL_MS = 2000L
+        private const val SWEEP_INTERVAL_MS = 2500L
+        private const val HEALTH_CHECK_INTERVAL_MS = 250L
         private const val NON_PLAYER_CLEAR_MS = 20000L
-        private const val MAX_BAD_FRAMES_BEFORE_RESET = 15
+        private const val MAX_BAD_FRAMES_BEFORE_RESET = 25
     }
 
     private data class MemRegion(val start: Long, val end: Long)
@@ -44,7 +45,10 @@ class EspMemoryReader {
     private data class CachedPlayer(
         val actorPtr: Long,
         val rootCompPtr: Long,
-        var teamId: Int
+        var teamId: Int,
+        var lastHp: Float = 100f,
+        var lastMaxHp: Float = 100f,
+        var isAlive: Boolean = true
     )
 
     private data class NearbyCand(
@@ -81,11 +85,12 @@ class EspMemoryReader {
     private var localTeamId: Int = -1
     private val playerVtables = HashSet<Long>(4)
 
-    // Cache Hemat CPU (mencegah spam syscall & overheat)
+    // Cache Hemat CPU
     private val cachedPlayers = ArrayList<CachedPlayer>(64)
     private val nonPlayerCache = HashSet<Long>(2048)
     private var lastActorListPtr: Long = 0L
     private var lastSweepMs: Long = 0L
+    private var lastHealthCheckMs: Long = 0L
     private var lastNonPlayerClearMs: Long = 0L
     private var consecutiveBadMatrix: Int = 0
     private var consecutiveBadWorld: Int = 0
@@ -329,7 +334,6 @@ class EspMemoryReader {
         return dot03 < 0.10f && dot13 < 0.10f && dot01 < 0.18f
     }
 
-    // Ekstrak posisi 3D kamera asli (camX, camY, camZ) dari ViewProjectionMatrix (Cramer's rule)
     private fun extractCameraPos(m: FloatArray, out: FloatArray): Boolean {
         val a00 = m[0].toDouble(); val a01 = m[4].toDouble(); val a02 = m[8].toDouble();  val b0 = -m[12].toDouble()
         val a10 = m[1].toDouble(); val a11 = m[5].toDouble(); val a12 = m[9].toDouble();  val b1 = -m[13].toDouble()
@@ -503,7 +507,6 @@ class EspMemoryReader {
         return false
     }
 
-    // Cari self-pointer APawn::Instigator == this (membedakan Pemain/Bot dari Senjata & Loot)
     private fun findSelfInstigatorOffset(actor: Long): Long {
         val n = readInto(actor + 0x80L, actorBuf, 0x160)
         if (n < 0x80) return 0L
@@ -517,7 +520,6 @@ class EspMemoryReader {
         return 0L
     }
 
-    // Cari Health/MaxHealth khusus pada aktor bertipe Karakter (BUKAN pada senjata/loot)
     private fun detectHealthOnPlayers(players: List<Long>): Long {
         if (players.isEmpty()) return 0L
         val maxOffIdx = 0x1800 / 4
@@ -592,12 +594,11 @@ class EspMemoryReader {
         return bestOff
     }
 
-    // Auto-deteksi offset TeamID (Int32 1..100) untuk menyembunyikan rekan satu tim
     private fun detectTeamIdOffset(localActor: Long, otherPlayers: List<Long>): Long {
         if (localActor == 0L || otherPlayers.isEmpty()) return 0L
 
         val startOff = 0x580L
-        val scanLen = 0x780 // 0x580 .. 0xD00
+        val scanLen = 0x780
         val slots = scanLen / 4
 
         val localN = readInto(localActor + startOff, actorBuf, scanLen)
@@ -657,9 +658,7 @@ class EspMemoryReader {
         for (i in 0 until slots) {
             if (!validSlot[i]) continue
             if (inRangeHits[i] < minValidPlayers) continue
-            // Wajib ada minimal 1 musuh (nilai berbeda) agar tidak salah ambil konstanta
             if (diffHits[i] < 1) continue
-            // Maksimal 7 rekan satu tim (BR squad=3, 8v8 TDM=7)
             if (sameHits[i] > 7) continue
             if (sampled >= 5 && sameHits[i] > (sampled * 6 / 10)) continue
 
@@ -675,7 +674,6 @@ class EspMemoryReader {
         return bestOff
     }
 
-    // Discovery Sweep ringan (hanya berjalan sekali tiap 2 detik)
     private fun runPlayerDiscoverySweep(
         actorListPtr: Long,
         rawActorCount: Int,
@@ -712,7 +710,6 @@ class EspMemoryReader {
         val lOff = if (useAutoMode) autoRelLocOff else manualLocOff
         if (rOff <= 0L || lOff <= 0L) return
 
-        // 1. Jika Auto Mode dan playerVtables belum terkunci: cari LocalPlayer dekat kamera
         if (useAutoMode && playerVtables.isEmpty() && hasCam) {
             val nearby = ArrayList<NearbyCand>(12)
             val vtableFreq = HashMap<Long, Int>(64)
@@ -746,7 +743,6 @@ class EspMemoryReader {
 
             nearby.sortBy { it.distSq }
 
-            // Prioritas 1: Actor dekat kamera yang punya Instigator == this (100% APawn / Karakter, bukan senjata)
             for (c in nearby) {
                 val freq = vtableFreq[c.vtable] ?: 0
                 if (freq > 130) continue
@@ -759,7 +755,6 @@ class EspMemoryReader {
                 }
             }
 
-            // Prioritas 2 (fallback): Actor terdekat di tengah kamera dengan frekuensi VTable wajar (<120)
             if (playerVtables.isEmpty()) {
                 for (c in nearby) {
                     val freq = vtableFreq[c.vtable] ?: 0
@@ -774,7 +769,6 @@ class EspMemoryReader {
             if (playerVtables.isEmpty()) return
         }
 
-        // 2. Kumpulkan seluruh karakter valid (lewat VTable karakter + Instigator check -> senjata/loot langsung dibuang)
         val seenThisSweep = HashSet<Long>(96)
         val matchedActors = ArrayList<CachedPlayer>(64)
         val allPlayerPtrs = ArrayList<Long>(64)
@@ -794,7 +788,6 @@ class EspMemoryReader {
 
             if (useAutoMode) {
                 var isPlayer = playerVtables.contains(vt)
-                // Izinkan VTable tambahan (misal AI Bot) HANYA jika juga punya Instigator == this
                 if (!isPlayer && autoInstigatorOff > 0L && playerVtables.size < 3) {
                     if (readPtr(actor + autoInstigatorOff) == actor) {
                         playerVtables.add(vt)
@@ -841,7 +834,6 @@ class EspMemoryReader {
             localActorPtr = 0L
         }
 
-        // 3. Auto-deteksi offset Health khusus pada daftar karakter (bukan senjata)
         if (useAutoMode && autoHealthOff <= 0L && allPlayerPtrs.isNotEmpty()) {
             val ordered = ArrayList<Long>(allPlayerPtrs.size)
             if (localActorPtr != 0L) ordered.add(localActorPtr)
@@ -851,7 +843,6 @@ class EspMemoryReader {
             autoHealthOff = detectHealthOnPlayers(ordered)
         }
 
-        // 4. Auto-deteksi offset TeamID menggunakan LocalPlayer sebagai referensi
         if (useAutoMode && autoTeamIdOff <= 0L && localActorPtr != 0L && allPlayerPtrs.size >= 2) {
             val others = allPlayerPtrs.filter { it != localActorPtr }
             autoTeamIdOff = detectTeamIdOffset(localActorPtr, others)
@@ -867,7 +858,6 @@ class EspMemoryReader {
             -1
         }
 
-        // 5. Bangun cache akhir (hanya musuh, tanpa diri sendiri & tanpa tim)
         val activeHpOff = if (useAutoMode) autoHealthOff else manualHealthOff
         val activeMaxHpOff = if (useAutoMode) {
             if (autoHealthOff > 0L) autoHealthOff + autoMaxHealthStride else 0L
@@ -897,6 +887,7 @@ class EspMemoryReader {
 
             cachedPlayers.add(p)
         }
+        lastHealthCheckMs = 0L
     }
 
     private fun currentAutoMask(): Int {
@@ -1064,6 +1055,7 @@ class EspMemoryReader {
         var relLocOff: Long
         var healthOff: Long
         var maxHealthOff: Long
+        var freshMatrixAddr = 0L
 
         if (useAutoMode) {
             if (autoWorldPtrAddr == 0L || autoMatrixAddr == 0L) {
@@ -1099,6 +1091,7 @@ class EspMemoryReader {
                 return outFloats.copyOf(HEADER_FLOATS)
             }
             consecutiveBadMatrix = 0
+            freshMatrixAddr = autoMatrixAddr
             for (i in 0 until 16) {
                 outFloats[i] = byteBuf.getFloat(i * 4)
             }
@@ -1144,7 +1137,8 @@ class EspMemoryReader {
                     return outFloats.copyOf(HEADER_FLOATS)
                 }
             }
-            if (!readBytes(vmBase + cfg[3], 64)) {
+            freshMatrixAddr = vmBase + cfg[3]
+            if (!readBytes(freshMatrixAddr, 64)) {
                 outFloats[16] = STATUS_BAD_MATRIX
                 return outFloats.copyOf(HEADER_FLOATS)
             }
@@ -1197,7 +1191,6 @@ class EspMemoryReader {
 
         val hasCam = extractCameraPos(outFloats, camPos)
 
-        // Jalankan sweep hanya setiap 2 detik (atau saat cache kosong / ganti map)
         if (actorListPtr != lastActorListPtr ||
             (useAutoMode && playerVtables.isEmpty()) ||
             now - lastSweepMs >= SWEEP_INTERVAL_MS
@@ -1213,22 +1206,37 @@ class EspMemoryReader {
             }
         }
 
-        // FAST LOOP: hanya baca pemain yang sudah di-cache (hemat CPU >300x)
+        // Health hanya dicek ulang tiap 250ms; 95% frame hanya baca 12-byte posisi per musuh
+        val shouldCheckHealth = healthOff > 0L &&
+            (lastHealthCheckMs == 0L || now - lastHealthCheckMs >= HEALTH_CHECK_INTERVAL_MS)
+        if (shouldCheckHealth) {
+            lastHealthCheckMs = now
+        }
+
         var enemyCount = 0
         for (i in 0 until cachedPlayers.size) {
             if (enemyCount >= MAX_OUTPUT_ENEMIES) break
             val p = cachedPlayers[i]
             if (p.actorPtr == localActorPtr) continue
 
-            var hp = 100f
-            var maxHp = 100f
             if (healthOff > 0L) {
-                hp = readFloat(p.actorPtr + healthOff)
-                if (!hp.isFinite() || hp <= 0.1f || hp > 150f) continue
-                if (maxHealthOff > 0L) {
-                    maxHp = readFloat(p.actorPtr + maxHealthOff)
-                    if (!maxHp.isFinite() || maxHp < 95f || maxHp > 150f || hp > maxHp + 1f) continue
+                if (shouldCheckHealth) {
+                    val hp = readFloat(p.actorPtr + healthOff)
+                    var alive = hp.isFinite() && hp > 0.1f && hp <= 150f
+                    var maxHp = 100f
+                    if (alive && maxHealthOff > 0L) {
+                        maxHp = readFloat(p.actorPtr + maxHealthOff)
+                        if (!maxHp.isFinite() || maxHp < 95f || maxHp > 150f || hp > maxHp + 1f) {
+                            alive = false
+                        }
+                    }
+                    p.isAlive = alive
+                    if (alive) {
+                        p.lastHp = hp
+                        p.lastMaxHp = maxHp
+                    }
                 }
+                if (!p.isAlive) continue
             }
 
             if (!readBytes(p.rootCompPtr + relLocOff, 12)) continue
@@ -1238,7 +1246,6 @@ class EspMemoryReader {
             if (!wx.isFinite() || !wy.isFinite() || !wz.isFinite()) continue
             if (wx == 0f && wy == 0f && wz == 0f) continue
 
-            // Filter cadangan agar tidak pernah menggambar diri sendiri (FPP & TPP)
             if (hasCam) {
                 val cdx = wx - camPos[0]
                 val cdy = wy - camPos[1]
@@ -1254,7 +1261,6 @@ class EspMemoryReader {
                 }
             }
 
-            // Deduplikasi 3D (jarak < 65 cm dianggap 1 tubuh yang sama -> anti ESP dobel)
             var isDuplicate = false
             for (k in 0 until enemyCount) {
                 val prevIdx = HEADER_FLOATS + k * FLOATS_PER_ENTITY
@@ -1272,16 +1278,36 @@ class EspMemoryReader {
             outFloats[baseIdx] = wx
             outFloats[baseIdx + 1] = wy
             outFloats[baseIdx + 2] = wz
-            outFloats[baseIdx + 3] = hp
-            outFloats[baseIdx + 4] = maxHp
+            outFloats[baseIdx + 3] = p.lastHp
+            outFloats[baseIdx + 4] = p.lastMaxHp
             outFloats[baseIdx + 5] = 0f
             enemyCount++
+        }
+
+        // Refresh ViewMatrix tepat sebelum digambar agar minim lag saat geser kamera
+        if (freshMatrixAddr != 0L && readBytes(freshMatrixAddr, 64)) {
+            val validFresh = if (useAutoMode) {
+                isValidViewProjectionMatrix()
+            } else {
+                var ok = true
+                for (i in 0 until 16) {
+                    if (!byteBuf.getFloat(i * 4).isFinite()) {
+                        ok = false
+                        break
+                    }
+                }
+                ok
+            }
+            if (validFresh) {
+                for (i in 0 until 16) {
+                    outFloats[i] = byteBuf.getFloat(i * 4)
+                }
+            }
         }
 
         outFloats[16] = STATUS_OK
         outFloats[17] = rawActorCount.toFloat()
         outFloats[18] = enemyCount.toFloat()
-        // Encode status: 2 = Auto + Filter Tim Aktif, 1 = Auto (Tim belum terkunci), 0 = Manual
         outFloats[19] = when {
             !useAutoMode -> 0f
             autoTeamIdOff > 0L && localTeamId > 0 -> 2f
@@ -1320,6 +1346,7 @@ class EspMemoryReader {
         nonPlayerCache.clear()
         lastActorListPtr = 0L
         lastSweepMs = 0L
+        lastHealthCheckMs = 0L
         lastNonPlayerClearMs = 0L
         consecutiveBadMatrix = 0
         consecutiveBadWorld = 0
