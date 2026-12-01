@@ -7,6 +7,7 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.os.Build
 import android.os.IBinder
+import android.os.Process
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.InputEvent
@@ -15,6 +16,8 @@ import android.view.MotionEvent
 import android.view.Surface
 import com.topjohnwu.superuser.ipc.RootService
 import org.lsposed.hiddenapibypass.HiddenApiBypass
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.lang.reflect.Method
 
 class DisplayRootService : RootService() {
@@ -41,6 +44,13 @@ class DisplayRootService : RootService() {
     private var injectInputEventMethod: Method? = null
     private var setDisplayIdMethod: Method? = null
     private var inputInitDone = false
+
+    private val threadBoosted = ThreadLocal<Boolean>()
+
+    private var refreshRateLocked = false
+    private var origMinRefresh: String? = null
+    private var origPeakRefresh: String? = null
+    private var origUserRefresh: String? = null
 
     private class FakePackageContext(
         base: Context,
@@ -76,11 +86,11 @@ class DisplayRootService : RootService() {
                     "injectInputEvent",
                     InputEvent::class.java,
                     Int::class.javaPrimitiveType
-                )
+                ).apply { isAccessible = true }
                 setDisplayIdMethod = InputEvent::class.java.getMethod(
                     "setDisplayId",
                     Int::class.javaPrimitiveType
-                )
+                ).apply { isAccessible = true }
             } catch (t: Throwable) {
                 lastErrorMessage = "InputManager reflection failed: ${t.javaClass.simpleName}: ${t.message}"
             } finally {
@@ -103,6 +113,50 @@ class DisplayRootService : RootService() {
         }
     }
 
+    private fun getSystemSetting(key: String): String? {
+        return try {
+            val proc = Runtime.getRuntime().exec(arrayOf("settings", "get", "system", key))
+            val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readLine()?.trim() }
+            proc.waitFor()
+            if (out.isNullOrEmpty() || out == "null") null else out
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun putOrDeleteSystemSetting(key: String, value: String?) {
+        try {
+            val cmd = if (value == null) {
+                arrayOf("settings", "delete", "system", key)
+            } else {
+                arrayOf("settings", "put", "system", key, value)
+            }
+            Runtime.getRuntime().exec(cmd).waitFor()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun applyRefreshRateLockInternal(enable: Boolean) {
+        synchronized(this) {
+            if (enable) {
+                if (!refreshRateLocked) {
+                    origMinRefresh = getSystemSetting("min_refresh_rate")
+                    origPeakRefresh = getSystemSetting("peak_refresh_rate")
+                    origUserRefresh = getSystemSetting("user_refresh_rate")
+                    refreshRateLocked = true
+                }
+                putOrDeleteSystemSetting("min_refresh_rate", "120")
+                putOrDeleteSystemSetting("peak_refresh_rate", "120")
+                putOrDeleteSystemSetting("user_refresh_rate", "120")
+            } else if (refreshRateLocked) {
+                putOrDeleteSystemSetting("min_refresh_rate", origMinRefresh)
+                putOrDeleteSystemSetting("peak_refresh_rate", origPeakRefresh)
+                putOrDeleteSystemSetting("user_refresh_rate", origUserRefresh)
+                refreshRateLocked = false
+            }
+        }
+    }
+
     private val binder = object : IDisplayRootService.Stub() {
 
         override fun createVirtualDisplay(
@@ -116,20 +170,21 @@ class DisplayRootService : RootService() {
                 return -1
             }
 
-            destroyVirtualDisplay()
+            try {
+                virtualDisplay?.release()
+            } catch (_: Throwable) {
+            }
+            virtualDisplay = null
             lastErrorMessage = ""
 
             val flagCandidates = intArrayOf(
-                // 1. Full Android 14-16 trusted interactive display (scrcpy style)
                 FLAG_PUBLIC or FLAG_PRESENTATION or FLAG_OWN_CONTENT_ONLY or
                     FLAG_SUPPORTS_TOUCH or FLAG_DESTROY_CONTENT_ON_REMOVAL or
                     FLAG_TRUSTED or FLAG_OWN_DISPLAY_GROUP or
                     FLAG_ALWAYS_UNLOCKED or FLAG_TOUCH_FEEDBACK_DISABLED,
-                // 2. Trusted display without display group / always unlocked
                 FLAG_PUBLIC or FLAG_PRESENTATION or FLAG_OWN_CONTENT_ONLY or
                     FLAG_SUPPORTS_TOUCH or FLAG_DESTROY_CONTENT_ON_REMOVAL or
                     FLAG_TRUSTED,
-                // 3. Minimal interactive fallback
                 FLAG_PUBLIC or FLAG_PRESENTATION or FLAG_OWN_CONTENT_ONLY or
                     FLAG_SUPPORTS_TOUCH or FLAG_DESTROY_CONTENT_ON_REMOVAL
             )
@@ -173,6 +228,13 @@ class DisplayRootService : RootService() {
 
             lastErrorMessage = errors.toString().take(1500)
             return -1
+        }
+
+        override fun updateSurface(surface: Surface?) {
+            try {
+                virtualDisplay?.surface = surface
+            } catch (_: Throwable) {
+            }
         }
 
         override fun getLastError(): String = lastErrorMessage
@@ -229,6 +291,13 @@ class DisplayRootService : RootService() {
 
         override fun injectMotionEvent(event: MotionEvent?, displayId: Int) {
             if (event == null || displayId <= 0) return
+            if (threadBoosted.get() != true) {
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+                } catch (_: Throwable) {
+                }
+                threadBoosted.set(true)
+            }
             try {
                 ensureInputReflection()
                 val im = inputManagerObj ?: return
@@ -276,7 +345,12 @@ class DisplayRootService : RootService() {
             }
         }
 
+        override fun setRefreshRateLock(enable: Boolean) {
+            applyRefreshRateLockInternal(enable)
+        }
+
         override fun destroyVirtualDisplay() {
+            applyRefreshRateLockInternal(false)
             try {
                 virtualDisplay?.release()
             } catch (_: Throwable) {
@@ -293,6 +367,7 @@ class DisplayRootService : RootService() {
     override fun onBind(intent: Intent): IBinder = binder
 
     override fun onUnbind(intent: Intent): Boolean {
+        applyRefreshRateLockInternal(false)
         try {
             virtualDisplay?.release()
         } catch (_: Throwable) {
@@ -302,6 +377,7 @@ class DisplayRootService : RootService() {
     }
 
     override fun onDestroy() {
+        applyRefreshRateLockInternal(false)
         try {
             virtualDisplay?.release()
         } catch (_: Throwable) {
