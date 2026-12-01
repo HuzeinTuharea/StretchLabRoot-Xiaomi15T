@@ -115,6 +115,8 @@ class StretchActivity : AppCompatActivity(), SurfaceHolder.Callback {
     @Volatile
     private var espRunning = false
     private var espThread: Thread? = null
+    @Volatile
+    private var currentBatteryTempC = 35.0f
 
     private val activePointers = HashMap<Int, PointerState>(MAX_POINTERS)
     private val tempProps = Array(MAX_POINTERS) { MotionEvent.PointerProperties() }
@@ -273,7 +275,12 @@ class StretchActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     }
                 }
                 val elapsed = System.currentTimeMillis() - startMs
-                val sleepMs = (33L - elapsed).coerceAtLeast(8L) // ~30Hz agar CPU tetap adem
+                val targetMs = when {
+                    currentBatteryTempC >= 43.0f -> 125L
+                    currentBatteryTempC >= 41.0f -> 85L
+                    else -> 58L
+                }
+                val sleepMs = (targetMs - elapsed).coerceAtLeast(12L)
                 try {
                     Thread.sleep(sleepMs)
                 } catch (_: InterruptedException) {
@@ -282,7 +289,7 @@ class StretchActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         }, "StretchEspPoller").apply { start() }
     }
-
+    
     private fun stopEspLoop() {
         espRunning = false
         espEnabled = false
@@ -398,12 +405,13 @@ class StretchActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun updateBatteryTempPill() {
+   private fun updateBatteryTempPill() {
         try {
             val batt = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
             val tempTenths = batt?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
             if (tempTenths > 0) {
                 val tempC = tempTenths / 10f
+                currentBatteryTempC = tempC
                 val espTag = if (espEnabled) " [ESP]" else ""
                 btnControlPill.text = String.format(Locale.US, "• MENU • %.1f°C%s", tempC, espTag)
                 btnControlPill.setTextColor(
