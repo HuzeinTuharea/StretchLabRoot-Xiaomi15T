@@ -21,13 +21,14 @@ class EspMemoryReader {
         const val STATUS_BAD_MATRIX = -5f
         const val STATUS_SCANNING = -6f
         const val STATUS_AUTO_FAILED = -7f
+        const val STATUS_MEM_BLOCKED = -8f
 
         private const val MAX_SCAN_ACTORS = 1200
         private const val MAX_OUTPUT_ENEMIES = 64
         private const val HEADER_FLOATS = 20
         private const val FLOATS_PER_ENTITY = 6
-        private const val SCAN_COOLDOWN_MS = 4500L
-        private const val SCAN_TIME_BUDGET_MS = 450L
+        private const val SLICE_BUDGET_MS = 180L
+        private const val RESCAN_COOLDOWN_MS = 8000L
     }
 
     private data class MemRegion(val start: Long, val end: Long)
@@ -37,7 +38,7 @@ class EspMemoryReader {
     private var cachedLibBase: Long = 0L
     private var memFd: FileDescriptor? = null
 
-    // Hasil Auto-Scan (disimpan di RAM selama proses game hidup)
+    // Hasil Auto-Scan
     private var autoWorldPtrAddr: Long = 0L
     private var autoMatrixAddr: Long = 0L
     private var autoPLevelOff: Long = 0x30L
@@ -45,9 +46,18 @@ class EspMemoryReader {
     private var autoRootCompOff: Long = 0x1B0L
     private var autoRelLocOff: Long = 0x160L
     private var autoHealthOff: Long = 0L
-    private var lastAutoScanMs: Long = 0L
 
-    private val rawBuf = ByteArray(64)
+    // State incremental scan (agar selesai 100% tanpa timeout)
+    private var scanRegions: List<MemRegion> = emptyList()
+    private var scanRegionIdx: Int = 0
+    private var scanCursor: Long = 0L
+    private var scanTotalBytes: Long = 0L
+    private var scanDoneBytes: Long = 0L
+    private var scanFinished: Boolean = false
+    private var scanFinishedMs: Long = 0L
+    private val seenPtrs = HashSet<Long>(8192)
+
+    private val rawBuf = ByteArray(128)
     private val byteBuf = ByteBuffer.wrap(rawBuf).order(ByteOrder.LITTLE_ENDIAN)
     private val scanChunk = ByteArray(65536)
     private val scanChunkBuf = ByteBuffer.wrap(scanChunk).order(ByteOrder.LITTLE_ENDIAN)
@@ -86,11 +96,27 @@ class EspMemoryReader {
 
         return try {
             memFd = Os.open("/proc/$pid/mem", OsConstants.O_RDONLY, 0)
+            // Cek apakah halaman kode libUE4.so benar-benar terbaca (tidak dikosongkan ACE)
+            if (!verifyMemoryReadable(base)) {
+                return STATUS_MEM_BLOCKED
+            }
             STATUS_OK
         } catch (_: Throwable) {
             close()
             STATUS_MEM_DENIED
         }
+    }
+
+    private fun verifyMemoryReadable(libBase: Long): Boolean {
+        val testOffsets = longArrayOf(0x1000L, 0x4000L, 0x10000L)
+        for (off in testOffsets) {
+            if (readBytes(libBase + off, 64)) {
+                for (i in 0 until 64) {
+                    if (rawBuf[i].toInt() != 0) return true
+                }
+            }
+        }
+        return false
     }
 
     private fun findPidByPackage(targetPkg: String): Int {
@@ -152,7 +178,8 @@ class EspMemoryReader {
                             if (range.size == 2) {
                                 val start = range[0].toLongOrNull(16) ?: 0L
                                 val end = range[1].toLongOrNull(16) ?: 0L
-                                if (start > 0L && end > start && (end - start) <= 64L * 1024L * 1024L) {
+                                val size = end - start
+                                if (start > 0L && size in 4096L..(96L * 1024L * 1024L)) {
                                     list.add(MemRegion(start, end))
                                 }
                             }
@@ -212,26 +239,23 @@ class EspMemoryReader {
             !m12.isFinite() || !m13.isFinite() || !m15.isFinite()
         ) return false
 
-        // Kolom ke-4 (m3, m7, m11) pada UE4 ViewProjectionMatrix adalah unit vector arah kamera
         val len3Sq = m3 * m3 + m7 * m7 + m11 * m11
-        if (len3Sq < 0.94f || len3Sq > 1.06f) return false
+        if (len3Sq < 0.92f || len3Sq > 1.08f) return false
 
-        // m15 adalah -dot(camPos, camForward) dalam cm UE4
-        if (abs(m15) < 10f || abs(m15) > 2_000_000f) return false
-        if (abs(m12) + abs(m13) < 5f) return false
+        if (abs(m15) > 5_000_000f) return false
+        if (abs(m12) + abs(m13) + abs(m15) < 10f) return false
 
-        // Kolom X dan Y harus punya skala FOV wajar & saling tegak lurus terhadap arah kamera
         val len0Sq = m0 * m0 + m4 * m4 + m8 * m8
         val len1Sq = m1 * m1 + m5 * m5 + m9 * m9
-        if (len0Sq < 0.2f || len0Sq > 80f || len1Sq < 0.2f || len1Sq > 80f) return false
+        if (len0Sq < 0.15f || len0Sq > 100f || len1Sq < 0.15f || len1Sq > 100f) return false
 
         val dot03 = abs(m0 * m3 + m4 * m7 + m8 * m11)
         val dot13 = abs(m1 * m3 + m5 * m7 + m9 * m11)
         val dot01 = abs(m0 * m1 + m4 * m5 + m8 * m9)
-        return dot03 < 0.08f && dot13 < 0.08f && dot01 < 0.15f
+        return dot03 < 0.10f && dot13 < 0.10f && dot01 < 0.18f
     }
 
-    private fun tryValidateWorld(uWorld: Long): Boolean {
+    private fun tryValidateWorldFast(uWorld: Long): Boolean {
         val pLevelCandidates = longArrayOf(0x30L, 0x20L, 0x38L)
         val actorArrCandidates = longArrayOf(0xA0L, 0x98L, 0xA8L, 0x70L)
         val rootCandidates = longArrayOf(0x1B0L, 0x1A8L, 0x1C0L, 0x1B8L, 0x148L, 0x158L, 0x138L, 0x130L)
@@ -248,24 +272,33 @@ class EspMemoryReader {
                 val max = byteBuf.getInt(12)
                 if (listPtr == 0L || count !in 30..15000 || max < count || max > 30000) continue
 
-                val sampleActors = LongArray(64)
-                var validActorPtrs = 0
-                val step = (count / 64).coerceAtLeast(1)
-                var idx = 0
-                while (idx < count && validActorPtrs < sampleActors.size) {
-                    val a = readPtr(listPtr + idx * 8L)
-                    if (a != 0L) {
-                        sampleActors[validActorPtrs++] = a
+                // Fast check: baca 16 pointer sekaligus dalam 1 syscall
+                if (!readBytes(listPtr, 128)) continue
+                var validQuick = 0
+                val sampleActors = LongArray(24)
+                var sampleCount = 0
+                for (k in 0 until 16) {
+                    val a = cleanAddr(byteBuf.getLong(k * 8))
+                    if (a != 0L && (a and 0x7L) == 0L) {
+                        validQuick++
+                        if (sampleCount < sampleActors.size) sampleActors[sampleCount++] = a
                     }
+                }
+                if (validQuick < 6) continue
+
+                // Tambah sampel dari tengah array
+                val step = (count / 12).coerceAtLeast(1)
+                var idx = step
+                while (idx < count && sampleCount < sampleActors.size) {
+                    val a = readPtr(listPtr + idx * 8L)
+                    if (a != 0L) sampleActors[sampleCount++] = a
                     idx += step
                 }
-                if (validActorPtrs < 12) continue
 
-                // Cari kombinasi RootComponent + RelativeLocation yang menghasilkan koordinat map UE4
                 for (rOff in rootCandidates) {
                     for (lOff in locCandidates) {
                         var coordHits = 0
-                        for (k in 0 until validActorPtrs) {
+                        for (k in 0 until sampleCount) {
                             val rc = readPtr(sampleActors[k] + rOff)
                             if (rc == 0L) continue
                             if (!readBytes(rc + lOff, 12)) continue
@@ -280,7 +313,7 @@ class EspMemoryReader {
                                 coordHits++
                             }
                         }
-                        if (coordHits >= 6) {
+                        if (coordHits >= 5) {
                             autoPLevelOff = pOff
                             autoActorArrOff = aOff
                             autoRootCompOff = rOff
@@ -296,7 +329,7 @@ class EspMemoryReader {
     }
 
     private fun detectHealthOffset(listPtr: Long, count: Int, rootOff: Long, locOff: Long): Long {
-        val candidates = ArrayList<Long>(40)
+        val candidates = ArrayList<Long>(32)
         val limit = count.coerceAtMost(400)
         for (i in 0 until limit) {
             val actor = readPtr(listPtr + i * 8L)
@@ -307,16 +340,15 @@ class EspMemoryReader {
             val wy = byteBuf.getFloat(4)
             if (wx.isFinite() && wy.isFinite() && abs(wx) > 100f && abs(wy) > 100f) {
                 candidates.add(actor)
-                if (candidates.size >= 40) break
+                if (candidates.size >= 32) break
             }
         }
         if (candidates.isEmpty()) return 0L
 
-        // Di UE4 PUBG, Health (float) dan HealthMax (float = 100.0) selalu bersebelahan (+4)
         var bestOff = 0L
         var bestHits = 0
         var off = 0x800L
-        while (off <= 0x1380L) {
+        while (off <= 0x1480L) {
             var hits = 0
             for (actor in candidates) {
                 if (!readBytes(actor + off, 8)) continue
@@ -337,39 +369,65 @@ class EspMemoryReader {
         return if (bestHits >= 1) bestOff else 0L
     }
 
-    private fun runAutoScanIfNeeded(): Boolean {
+    private fun resetScanState() {
+        scanRegions = collectUe4WritableRegions(cachedPid)
+        scanRegionIdx = 0
+        scanCursor = if (scanRegions.isNotEmpty()) scanRegions[0].start else 0L
+        scanTotalBytes = scanRegions.sumOf { it.end - it.start }
+        scanDoneBytes = 0L
+        scanFinished = false
+        seenPtrs.clear()
+    }
+
+    private fun stepIncrementalScan(): Float {
         val now = System.currentTimeMillis()
-        if (autoWorldPtrAddr != 0L && autoMatrixAddr != 0L) return true
-        if (now - lastAutoScanMs < SCAN_COOLDOWN_MS) return false
-        lastAutoScanMs = now
+        if (autoWorldPtrAddr != 0L && autoMatrixAddr != 0L) return STATUS_OK
 
-        val fd = memFd ?: return false
-        val regions = collectUe4WritableRegions(cachedPid)
-        if (regions.isEmpty()) return false
+        if (scanFinished) {
+            if (now - scanFinishedMs < RESCAN_COOLDOWN_MS) {
+                return STATUS_AUTO_FAILED
+            }
+            resetScanState()
+        } else if (scanRegions.isEmpty()) {
+            resetScanState()
+            if (scanRegions.isEmpty()) {
+                scanFinished = true
+                scanFinishedMs = now
+                return STATUS_AUTO_FAILED
+            }
+        }
 
-        val deadline = now + SCAN_TIME_BUDGET_MS
-        val seenPtrs = HashSet<Long>(4096)
-        val vmTailOffsets = longArrayOf(0x200L, 0x510L, 0x6D0L, 0x7C0L, 0x270L, 0x280L)
+        val fd = memFd ?: return STATUS_MEM_DENIED
+        val deadline = now + SLICE_BUDGET_MS
+        val vmTailOffsets = longArrayOf(0x200L, 0x270L, 0x280L, 0x510L, 0x6D0L, 0x7C0L)
 
-        for (reg in regions) {
-            var addr = reg.start
-            while (addr < reg.end) {
+        while (scanRegionIdx < scanRegions.size) {
+            val reg = scanRegions[scanRegionIdx]
+            if (scanCursor < reg.start || scanCursor >= reg.end) {
+                scanCursor = reg.start
+            }
+
+            while (scanCursor < reg.end) {
                 if (System.currentTimeMillis() > deadline) {
-                    return autoWorldPtrAddr != 0L && autoMatrixAddr != 0L
+                    return STATUS_SCANNING
                 }
-                val toRead = ((reg.end - addr).coerceAtMost(scanChunk.size.toLong())).toInt()
+
+                val toRead = ((reg.end - scanCursor).coerceAtMost(scanChunk.size.toLong())).toInt()
                 val n = try {
-                    Os.pread(fd, scanChunk, 0, toRead, addr)
+                    Os.pread(fd, scanChunk, 0, toRead, scanCursor)
                 } catch (_: Throwable) {
                     -1
                 }
-                if (n <= 0) break
+                if (n <= 0) {
+                    scanDoneBytes += (reg.end - scanCursor)
+                    scanCursor = reg.end
+                    break
+                }
 
                 var pos = 0
                 while (pos + 8 <= n) {
                     val ptr = cleanAddr(scanChunkBuf.getLong(pos))
                     if (ptr != 0L && (ptr and 0x7L) == 0L && seenPtrs.add(ptr)) {
-                        // 1. Cari ViewMatrix
                         if (autoMatrixAddr == 0L) {
                             val sub = readPtr(ptr + 0x20L)
                             if (sub != 0L) {
@@ -390,21 +448,30 @@ class EspMemoryReader {
                             }
                         }
 
-                        // 2. Cari UWorld (GWorld*)
-                        if (autoWorldPtrAddr == 0L && tryValidateWorld(ptr)) {
-                            autoWorldPtrAddr = addr + pos
+                        if (autoWorldPtrAddr == 0L && tryValidateWorldFast(ptr)) {
+                            autoWorldPtrAddr = scanCursor + pos
                         }
 
                         if (autoWorldPtrAddr != 0L && autoMatrixAddr != 0L) {
-                            return true
+                            return STATUS_OK
                         }
                     }
                     pos += 8
                 }
-                addr += n
+
+                scanCursor += n
+                scanDoneBytes += n
+            }
+
+            scanRegionIdx++
+            if (scanRegionIdx < scanRegions.size) {
+                scanCursor = scanRegions[scanRegionIdx].start
             }
         }
-        return autoWorldPtrAddr != 0L && autoMatrixAddr != 0L
+
+        scanFinished = true
+        scanFinishedMs = System.currentTimeMillis()
+        return if (autoWorldPtrAddr != 0L && autoMatrixAddr != 0L) STATUS_OK else STATUS_AUTO_FAILED
     }
 
     @Synchronized
@@ -435,17 +502,30 @@ class EspMemoryReader {
 
         if (useAutoMode) {
             if (autoWorldPtrAddr == 0L || autoMatrixAddr == 0L) {
-                val found = runAutoScanIfNeeded()
-                if (!found) {
-                    outFloats[16] = STATUS_AUTO_FAILED
-                    outFloats[17] = if (autoWorldPtrAddr != 0L) 1f else 0f
-                    outFloats[18] = if (autoMatrixAddr != 0L) 1f else 0f
+                val scanState = stepIncrementalScan()
+                if (scanState != STATUS_OK) {
+                    outFloats[16] = scanState
+                    if (scanState == STATUS_SCANNING) {
+                        val pct = if (scanTotalBytes > 0L) {
+                            ((scanDoneBytes * 100L) / scanTotalBytes).toInt().coerceIn(0, 99)
+                        } else 0
+                        outFloats[17] = pct.toFloat()
+                        val mask = (if (autoWorldPtrAddr != 0L) 1 else 0) +
+                            (if (autoMatrixAddr != 0L) 2 else 0)
+                        outFloats[18] = mask.toFloat()
+                        outFloats[19] = (scanTotalBytes / (1024f * 1024f))
+                    } else {
+                        outFloats[17] = if (autoWorldPtrAddr != 0L) 1f else 0f
+                        outFloats[18] = if (autoMatrixAddr != 0L) 1f else 0f
+                        outFloats[19] = (scanTotalBytes / (1024f * 1024f))
+                    }
                     return outFloats.copyOf(HEADER_FLOATS)
                 }
             }
 
             if (!readBytes(autoMatrixAddr, 64) || !isValidViewProjectionMatrix()) {
                 autoMatrixAddr = 0L
+                resetScanState()
                 outFloats[16] = STATUS_SCANNING
                 return outFloats.copyOf(HEADER_FLOATS)
             }
@@ -456,6 +536,7 @@ class EspMemoryReader {
             uWorld = readPtr(autoWorldPtrAddr)
             if (uWorld == 0L) {
                 autoWorldPtrAddr = 0L
+                resetScanState()
                 outFloats[16] = STATUS_SCANNING
                 return outFloats.copyOf(HEADER_FLOATS)
             }
@@ -467,7 +548,6 @@ class EspMemoryReader {
             healthOff = if (autoHealthOff > 0L) autoHealthOff else cfg[8]
             maxHealthOff = if (autoHealthOff > 0L) autoHealthOff + 4L else cfg[9]
         } else {
-            // Mode Manual (jika offset hex diisi user)
             var vmBase = readPtr(cachedLibBase + cfg[1])
             if (vmBase == 0L) {
                 outFloats[16] = STATUS_BAD_MATRIX
@@ -508,14 +588,20 @@ class EspMemoryReader {
 
         val pLevel = readPtr(uWorld + pLevelOff)
         if (pLevel == 0L) {
-            if (useAutoMode) autoWorldPtrAddr = 0L
+            if (useAutoMode) {
+                autoWorldPtrAddr = 0L
+                resetScanState()
+            }
             outFloats[16] = STATUS_BAD_WORLD
             return outFloats.copyOf(HEADER_FLOATS)
         }
         val actorListPtr = readPtr(pLevel + actorArrOff)
         val rawActorCount = readInt(pLevel + actorArrOff + 8L)
         if (actorListPtr == 0L || rawActorCount <= 0 || rawActorCount > 20000) {
-            if (useAutoMode) autoWorldPtrAddr = 0L
+            if (useAutoMode) {
+                autoWorldPtrAddr = 0L
+                resetScanState()
+            }
             outFloats[16] = STATUS_BAD_WORLD
             return outFloats.copyOf(HEADER_FLOATS)
         }
@@ -528,7 +614,6 @@ class EspMemoryReader {
             val actor = readPtr(actorListPtr + i * 8L)
             if (actor == 0L) continue
 
-            // Filter karakter hidup agar tidak menggambar pohon/pintu/mobil
             val hp = readFloat(actor + healthOff)
             if (!hp.isFinite() || hp <= 0.1f || hp > 150f) continue
 
@@ -584,6 +669,13 @@ class EspMemoryReader {
         autoWorldPtrAddr = 0L
         autoMatrixAddr = 0L
         autoHealthOff = 0L
-        lastAutoScanMs = 0L
+        scanRegions = emptyList()
+        scanRegionIdx = 0
+        scanCursor = 0L
+        scanTotalBytes = 0L
+        scanDoneBytes = 0L
+        scanFinished = false
+        scanFinishedMs = 0L
+        seenPtrs.clear()
     }
 }
