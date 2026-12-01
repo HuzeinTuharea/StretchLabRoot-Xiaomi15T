@@ -261,11 +261,11 @@ class StretchActivity : AppCompatActivity(), SurfaceHolder.Callback {
         espRunning = true
         espThread = Thread({
             try {
-                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE)
             } catch (_: Throwable) {
             }
             while (espRunning && espEnabled) {
-                val startMs = System.currentTimeMillis()
+                val startNs = System.nanoTime()
                 val svc = rootService
                 if (svc != null && activeDisplayId > 0) {
                     try {
@@ -274,13 +274,13 @@ class StretchActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     } catch (_: Throwable) {
                     }
                 }
-                val elapsed = System.currentTimeMillis() - startMs
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
                 val targetMs = when {
-                    currentBatteryTempC >= 43.0f -> 125L
-                    currentBatteryTempC >= 41.0f -> 85L
-                    else -> 58L
+                    currentBatteryTempC >= 43.0f -> 25L // 40 FPS jika panas
+                    currentBatteryTempC >= 41.0f -> 16L // 60 FPS jika hangat
+                    else -> 11L                         // ~90 FPS saat normal
                 }
-                val sleepMs = (targetMs - elapsed).coerceAtLeast(12L)
+                val sleepMs = (targetMs - elapsedMs).coerceAtLeast(2L)
                 try {
                     Thread.sleep(sleepMs)
                 } catch (_: InterruptedException) {
