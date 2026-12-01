@@ -10,6 +10,13 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
+    <com.stretchlab.root.EspOverlayView
+        android:id="@+id/espOverlayView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:clickable="false"
+        android:focusable="false" />
+
     <View
         android:id="@+id/viewCrosshairDot"
         android:layout_width="4dp"
