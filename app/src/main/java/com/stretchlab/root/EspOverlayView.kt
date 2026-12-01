@@ -85,6 +85,14 @@ class EspOverlayView @JvmOverloads constructor(
         return true
     }
 
+    private fun formatMask(mask: Int): String {
+        val w = if ((mask and EspMemoryReader.MASK_WORLD) != 0) "OK" else "FAIL"
+        val m = if ((mask and EspMemoryReader.MASK_MATRIX) != 0) "OK" else "FAIL"
+        val r = if ((mask and EspMemoryReader.MASK_ROOTLOC) != 0) "OK" else "FAIL"
+        val h = if ((mask and EspMemoryReader.MASK_HEALTH) != 0) "OK" else "FAIL"
+        return "W:$w M:$m R:$r H:$h"
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (!espEnabled) return
@@ -104,21 +112,17 @@ class EspOverlayView @JvmOverloads constructor(
         if (showDebugStatus) {
             val statusStr = when (status) {
                 EspMemoryReader.STATUS_OK ->
-                    if (val19 > 0.5f) "ESP AUTO AKTIF | Target: $val18"
+                    if (val19 > 0.5f) "ESP AUTO AKTIF | Target: $val18 (A:$val17)"
                     else "ESP MANUAL AKTIF | Target: $val18"
                 EspMemoryReader.STATUS_NO_PID -> "ESP: Menunggu proses game..."
                 EspMemoryReader.STATUS_NO_LIBUE4 -> "ESP: libUE4.so belum termuat"
                 EspMemoryReader.STATUS_MEM_DENIED -> "ESP: Akses /proc/mem ditolak kernel"
                 EspMemoryReader.STATUS_MEM_BLOCKED -> "ESP: Bacaan libUE4 diblokir ACE/kernel"
                 EspMemoryReader.STATUS_SCANNING -> {
-                    val wOk = if ((val18 and 1) != 0) "OK" else "..."
-                    val mOk = if ((val18 and 2) != 0) "OK" else "..."
-                    String.format(Locale.US, "ESP Scan %d%% (%.1fMB) | W:%s M:%s", val17, val19, wOk, mOk)
+                    String.format(Locale.US, "ESP Scan %d%% (%.1fMB) | %s", val17, val19, formatMask(val18))
                 }
                 EspMemoryReader.STATUS_AUTO_FAILED -> {
-                    val wOk = if (val17 > 0) "OK" else "FAIL"
-                    val mOk = if (val18 > 0) "OK" else "FAIL"
-                    String.format(Locale.US, "ESP 100%% Gagal (%.1fMB) | W:%s M:%s", val19, wOk, mOk)
+                    String.format(Locale.US, "ESP Gagal (%.1fMB A:%d) | %s", val19, val18, formatMask(val17))
                 }
                 EspMemoryReader.STATUS_BAD_MATRIX -> "ESP: Offset ViewWorld salah"
                 else -> "ESP: Offset GWorld salah"
