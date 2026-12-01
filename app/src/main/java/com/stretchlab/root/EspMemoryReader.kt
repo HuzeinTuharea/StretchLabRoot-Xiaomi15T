@@ -28,16 +28,33 @@ class EspMemoryReader {
         const val MASK_ROOTLOC = 4
         const val MASK_HEALTH = 8
 
-        private const val MAX_SCAN_ACTORS = 1400
+        private const val MAX_SCAN_ACTORS = 1800
         private const val MAX_OUTPUT_ENEMIES = 64
         private const val HEADER_FLOATS = 20
         private const val FLOATS_PER_ENTITY = 6
-        private const val SLICE_BUDGET_MS = 180L
+        private const val SLICE_BUDGET_MS = 140L
         private const val RESCAN_COOLDOWN_MS = 8000L
-        private const val HEALTH_RETRY_MS = 2500L
+        private const val SWEEP_INTERVAL_MS = 2000L
+        private const val NON_PLAYER_CLEAR_MS = 20000L
+        private const val MAX_BAD_FRAMES_BEFORE_RESET = 15
     }
 
     private data class MemRegion(val start: Long, val end: Long)
+
+    private data class CachedPlayer(
+        val actorPtr: Long,
+        val rootCompPtr: Long,
+        var teamId: Int
+    )
+
+    private data class NearbyCand(
+        val actorPtr: Long,
+        val vtable: Long,
+        val rootCompPtr: Long,
+        val distSq: Float,
+        val ndcX: Float,
+        val depthCm: Float
+    )
 
     private var cachedPkg: String = ""
     private var cachedPid: Int = -1
@@ -45,7 +62,7 @@ class EspMemoryReader {
     private var cachedLibEnd: Long = 0L
     private var memFd: FileDescriptor? = null
 
-    // Hasil Auto-Scan
+    // Hasil Auto-Scan (World & Matrix)
     private var autoWorldPtrAddr: Long = 0L
     private var autoWorldDerefDepth: Int = 1
     private var autoWorldMidOff: Long = 0L
@@ -56,7 +73,22 @@ class EspMemoryReader {
     private var autoRelLocOff: Long = 0L
     private var autoHealthOff: Long = 0L
     private var autoMaxHealthStride: Long = 4L
-    private var lastHealthRetryMs: Long = 0L
+
+    // Identifikasi LocalPlayer, VTable Karakter, & Auto-TeamID
+    private var autoInstigatorOff: Long = 0L
+    private var autoTeamIdOff: Long = 0L
+    private var localActorPtr: Long = 0L
+    private var localTeamId: Int = -1
+    private val playerVtables = HashSet<Long>(4)
+
+    // Cache Hemat CPU (mencegah spam syscall & overheat)
+    private val cachedPlayers = ArrayList<CachedPlayer>(64)
+    private val nonPlayerCache = HashSet<Long>(2048)
+    private var lastActorListPtr: Long = 0L
+    private var lastSweepMs: Long = 0L
+    private var lastNonPlayerClearMs: Long = 0L
+    private var consecutiveBadMatrix: Int = 0
+    private var consecutiveBadWorld: Int = 0
     private var lastDetectedActors: Int = 0
 
     // State incremental scan
@@ -70,12 +102,16 @@ class EspMemoryReader {
     private val seenPtrs = HashSet<Long>(8192)
     private val seenWorldCands = HashSet<Long>(8192)
 
+    // Pre-allocated buffers (zero GC allocation per frame)
     private val rawBuf = ByteArray(128)
     private val byteBuf = ByteBuffer.wrap(rawBuf).order(ByteOrder.LITTLE_ENDIAN)
     private val actorBuf = ByteArray(6144)
     private val actorByteBuf = ByteBuffer.wrap(actorBuf).order(ByteOrder.LITTLE_ENDIAN)
+    private val actorPtrBytes = ByteArray(MAX_SCAN_ACTORS * 8)
+    private val actorPtrBuf = ByteBuffer.wrap(actorPtrBytes).order(ByteOrder.LITTLE_ENDIAN)
     private val scanChunk = ByteArray(65536)
     private val scanChunkBuf = ByteBuffer.wrap(scanChunk).order(ByteOrder.LITTLE_ENDIAN)
+    private val camPos = FloatArray(3)
     private val outFloats = FloatArray(HEADER_FLOATS + MAX_OUTPUT_ENEMIES * FLOATS_PER_ENTITY)
 
     private fun cleanAddr(addr: Long): Long {
@@ -293,6 +329,37 @@ class EspMemoryReader {
         return dot03 < 0.10f && dot13 < 0.10f && dot01 < 0.18f
     }
 
+    // Ekstrak posisi 3D kamera asli (camX, camY, camZ) dari ViewProjectionMatrix (Cramer's rule)
+    private fun extractCameraPos(m: FloatArray, out: FloatArray): Boolean {
+        val a00 = m[0].toDouble(); val a01 = m[4].toDouble(); val a02 = m[8].toDouble();  val b0 = -m[12].toDouble()
+        val a10 = m[1].toDouble(); val a11 = m[5].toDouble(); val a12 = m[9].toDouble();  val b1 = -m[13].toDouble()
+        val a20 = m[3].toDouble(); val a21 = m[7].toDouble(); val a22 = m[11].toDouble(); val b2 = -m[15].toDouble()
+
+        val det = a00 * (a11 * a22 - a12 * a21) -
+            a01 * (a10 * a22 - a12 * a20) +
+            a02 * (a10 * a21 - a11 * a20)
+        if (abs(det) < 1e-6) return false
+
+        val detX = b0 * (a11 * a22 - a12 * a21) -
+            a01 * (b1 * a22 - a12 * b2) +
+            a02 * (b1 * a21 - a11 * b2)
+        val detY = a00 * (b1 * a22 - a12 * b2) -
+            b0 * (a10 * a22 - a12 * a20) +
+            a02 * (a10 * b2 - b1 * a20)
+        val detZ = a00 * (a11 * b2 - b1 * a21) -
+            a01 * (a10 * b2 - b1 * a20) +
+            b0 * (a10 * a21 - a11 * a20)
+
+        val cx = (detX / det).toFloat()
+        val cy = (detY / det).toFloat()
+        val cz = (detZ / det).toFloat()
+        if (!cx.isFinite() || !cy.isFinite() || !cz.isFinite()) return false
+        out[0] = cx
+        out[1] = cy
+        out[2] = cz
+        return true
+    }
+
     private fun tryValidateWorldVtable(uWorld: Long): Boolean {
         val pLevelCandidates = longArrayOf(0x30L, 0x20L, 0x38L, 0x40L, 0x90L)
         val actorArrCandidates = longArrayOf(0xA0L, 0x98L, 0xA8L, 0xB0L, 0xB8L, 0x70L)
@@ -310,7 +377,6 @@ class EspMemoryReader {
                 if (listPtr == 0L || isInLibUe4(listPtr)) continue
                 if (count !in 25..25000 || max < count || max > 65536) continue
 
-                // Baca 16 pointer pertama dalam 1 syscall ke actorBuf
                 val n = readInto(listPtr, actorBuf, 128)
                 if (n < 128) continue
                 var validVtables = 0
@@ -322,15 +388,10 @@ class EspMemoryReader {
                 }
                 if (validVtables < 6) continue
 
-                // UWorld + ULevel + TArray<AActor*> asli terverifikasi via VTable libUE4
                 autoPLevelOff = pOff
                 autoActorArrOff = aOff
                 lastDetectedActors = count
-
-                if (detectRootAndLocation(listPtr, count)) {
-                    autoHealthOff = detectHealthOffset(listPtr, count, autoRootCompOff, autoRelLocOff)
-                    lastHealthRetryMs = System.currentTimeMillis()
-                }
+                detectRootAndLocation(listPtr, count)
                 return true
             }
         }
@@ -351,7 +412,6 @@ class EspMemoryReader {
         }
         if (sampleCount < 6) return false
 
-        // Cari offset RootComponent di 0x100..0x2F8 (step 8)
         val rStart = 0x100L
         val rLen = 0x200
         val rHits = IntArray(rLen / 8)
@@ -377,7 +437,6 @@ class EspMemoryReader {
 
         if (topR.isEmpty()) return false
 
-        // Cari offset RelativeLocation di 0x100..0x280 (step 4)
         val lStart = 0x100L
         val lLen = 0x180
 
@@ -444,25 +503,31 @@ class EspMemoryReader {
         return false
     }
 
-    private fun detectHealthOffset(listPtr: Long, count: Int, rootOff: Long, locOff: Long): Long {
-        if (rootOff <= 0L || locOff <= 0L) return 0L
-        val step = (count / 260).coerceAtLeast(1)
+    // Cari self-pointer APawn::Instigator == this (membedakan Pemain/Bot dari Senjata & Loot)
+    private fun findSelfInstigatorOffset(actor: Long): Long {
+        val n = readInto(actor + 0x80L, actorBuf, 0x160)
+        if (n < 0x80) return 0L
+        var pos = 0
+        while (pos + 8 <= n) {
+            if (cleanAddr(actorByteBuf.getLong(pos)) == actor) {
+                return 0x80L + pos
+            }
+            pos += 8
+        }
+        return 0L
+    }
+
+    // Cari Health/MaxHealth khusus pada aktor bertipe Karakter (BUKAN pada senjata/loot)
+    private fun detectHealthOnPlayers(players: List<Long>): Long {
+        if (players.isEmpty()) return 0L
         val maxOffIdx = 0x1800 / 4
         val hits4 = IntArray(maxOffIdx)
         val hits8 = IntArray(maxOffIdx)
+        val injuredBonus = IntArray(maxOffIdx)
         var inspected = 0
 
-        var idx = 0
-        while (idx < count && inspected < 260) {
-            val actor = readPtr(listPtr + idx * 8L)
-            idx += step
-            if (actor == 0L || isInLibUe4(actor) || !isInLibUe4(readPtr(actor))) continue
-            val rc = readPtr(actor + rootOff)
-            if (rc == 0L || !readBytes(rc + locOff, 12)) continue
-            val wx = byteBuf.getFloat(0)
-            val wy = byteBuf.getFloat(4)
-            if (!wx.isFinite() || !wy.isFinite() || abs(wx) + abs(wy) < 50f) continue
-
+        for (actor in players) {
+            if (inspected >= 32) break
             val n = readInto(actor + 0x500L, actorBuf, 0x1800)
             if (n < 0x800) continue
             inspected++
@@ -473,7 +538,9 @@ class EspMemoryReader {
                 if (hp.isFinite() && hp in 1.0f..100.5f) {
                     val m4 = actorByteBuf.getFloat(pos + 4)
                     if (m4.isFinite() && m4 in 99.5f..100.5f) {
-                        hits4[pos ushr 2]++
+                        val slot = pos ushr 2
+                        hits4[slot]++
+                        if (hp < 99.0f) injuredBonus[slot] += 4
                     }
                     val m8 = actorByteBuf.getFloat(pos + 8)
                     if (m8.isFinite() && m8 in 99.5f..100.5f) {
@@ -483,19 +550,19 @@ class EspMemoryReader {
                 pos += 4
             }
         }
-
         if (inspected == 0) return 0L
-        val maxReasonable = (inspected * 6 / 10).coerceAtLeast(10).coerceAtMost(120)
 
         var bestOff = 0L
         var bestScore = 0
         var bestStride = 4L
+        val minHits = (inspected / 3).coerceAtLeast(1)
 
         for (i in hits4.indices) {
             val h = hits4[i]
-            if (h in 1..maxReasonable) {
+            if (h >= minHits) {
                 val off = 0x500L + i * 4L
-                val score = h * 10 + if (off >= 0x800L) 5 else 0
+                val rangeBonus = if (off in 0x900L..0x1500L) 6 else 0
+                val score = h * 10 + injuredBonus[i] + rangeBonus
                 if (score > bestScore) {
                     bestScore = score
                     bestOff = off
@@ -507,9 +574,9 @@ class EspMemoryReader {
         if (bestOff == 0L) {
             for (i in hits8.indices) {
                 val h = hits8[i]
-                if (h in 1..maxReasonable) {
+                if (h >= minHits) {
                     val off = 0x500L + i * 4L
-                    val score = h * 10 + if (off >= 0x800L) 5 else 0
+                    val score = h * 10 + if (off in 0x900L..0x1500L) 6 else 0
                     if (score > bestScore) {
                         bestScore = score
                         bestOff = off
@@ -525,12 +592,319 @@ class EspMemoryReader {
         return bestOff
     }
 
+    // Auto-deteksi offset TeamID (Int32 1..100) untuk menyembunyikan rekan satu tim
+    private fun detectTeamIdOffset(localActor: Long, otherPlayers: List<Long>): Long {
+        if (localActor == 0L || otherPlayers.isEmpty()) return 0L
+
+        val startOff = 0x580L
+        val scanLen = 0x780 // 0x580 .. 0xD00
+        val slots = scanLen / 4
+
+        val localN = readInto(localActor + startOff, actorBuf, scanLen)
+        if (localN < 0x200) return 0L
+
+        val localVals = IntArray(slots)
+        val validSlot = BooleanArray(slots)
+        var candCount = 0
+        for (i in 0 until (localN / 4)) {
+            val v = actorByteBuf.getInt(i * 4)
+            if (v in 1..100) {
+                localVals[i] = v
+                validSlot[i] = true
+                candCount++
+            }
+        }
+        if (candCount == 0) return 0L
+
+        val inRangeHits = IntArray(slots)
+        val sameHits = IntArray(slots)
+        val diffHits = IntArray(slots)
+        val distinctSets = Array<HashSet<Int>?>(slots) { null }
+        var sampled = 0
+
+        for (actor in otherPlayers) {
+            if (sampled >= 36) break
+            val n = readInto(actor + startOff, actorBuf, scanLen)
+            if (n < 0x200) continue
+            sampled++
+            val limit = (n / 4).coerceAtMost(slots)
+            for (i in 0 until limit) {
+                if (!validSlot[i]) continue
+                val v = actorByteBuf.getInt(i * 4)
+                if (v in 1..100) {
+                    inRangeHits[i]++
+                    if (v == localVals[i]) {
+                        sameHits[i]++
+                    } else {
+                        diffHits[i]++
+                    }
+                    var set = distinctSets[i]
+                    if (set == null) {
+                        set = HashSet(8)
+                        set.add(localVals[i])
+                        distinctSets[i] = set
+                    }
+                    set.add(v)
+                }
+            }
+        }
+        if (sampled == 0) return 0L
+
+        var bestOff = 0L
+        var bestScore = 0
+        val minValidPlayers = (sampled * 8 / 10).coerceAtLeast(1)
+
+        for (i in 0 until slots) {
+            if (!validSlot[i]) continue
+            if (inRangeHits[i] < minValidPlayers) continue
+            // Wajib ada minimal 1 musuh (nilai berbeda) agar tidak salah ambil konstanta
+            if (diffHits[i] < 1) continue
+            // Maksimal 7 rekan satu tim (BR squad=3, 8v8 TDM=7)
+            if (sameHits[i] > 7) continue
+            if (sampled >= 5 && sameHits[i] > (sampled * 6 / 10)) continue
+
+            val distinct = distinctSets[i]?.size ?: 1
+            val off = startOff + i * 4L
+            val rangeBonus = if (off in 0x780L..0xAC0L) 15 else 0
+            val score = distinct * 12 + inRangeHits[i] * 3 + rangeBonus
+            if (score > bestScore) {
+                bestScore = score
+                bestOff = off
+            }
+        }
+        return bestOff
+    }
+
+    // Discovery Sweep ringan (hanya berjalan sekali tiap 2 detik)
+    private fun runPlayerDiscoverySweep(
+        actorListPtr: Long,
+        rawActorCount: Int,
+        matrix: FloatArray,
+        hasCam: Boolean,
+        useAutoMode: Boolean,
+        manualRootOff: Long,
+        manualLocOff: Long,
+        manualHealthOff: Long,
+        manualMaxHealthOff: Long,
+        manualTeamOff: Long,
+        manualTeamFilter: Int
+    ) {
+        val now = System.currentTimeMillis()
+        if (actorListPtr != lastActorListPtr) {
+            lastActorListPtr = actorListPtr
+            nonPlayerCache.clear()
+            cachedPlayers.clear()
+            localActorPtr = 0L
+            localTeamId = -1
+        }
+        if (now - lastNonPlayerClearMs > NON_PLAYER_CLEAR_MS) {
+            nonPlayerCache.clear()
+            lastNonPlayerClearMs = now
+        }
+
+        val scanLimit = rawActorCount.coerceAtMost(MAX_SCAN_ACTORS)
+        val bytesToRead = scanLimit * 8
+        val gotBytes = readInto(actorListPtr, actorPtrBytes, bytesToRead)
+        if (gotBytes < 8) return
+        val ptrCount = gotBytes / 8
+
+        val rOff = if (useAutoMode) autoRootCompOff else manualRootOff
+        val lOff = if (useAutoMode) autoRelLocOff else manualLocOff
+        if (rOff <= 0L || lOff <= 0L) return
+
+        // 1. Jika Auto Mode dan playerVtables belum terkunci: cari LocalPlayer dekat kamera
+        if (useAutoMode && playerVtables.isEmpty() && hasCam) {
+            val nearby = ArrayList<NearbyCand>(12)
+            val vtableFreq = HashMap<Long, Int>(64)
+
+            for (i in 0 until ptrCount) {
+                val actor = cleanAddr(actorPtrBuf.getLong(i * 8))
+                if (actor == 0L || isInLibUe4(actor)) continue
+                val vt = readPtr(actor)
+                if (!isInLibUe4(vt)) continue
+                vtableFreq[vt] = (vtableFreq[vt] ?: 0) + 1
+
+                val rc = readPtr(actor + rOff)
+                if (rc == 0L || isInLibUe4(rc)) continue
+                if (!readBytes(rc + lOff, 12)) continue
+                val wx = byteBuf.getFloat(0)
+                val wy = byteBuf.getFloat(4)
+                val wz = byteBuf.getFloat(8)
+                if (!wx.isFinite() || !wy.isFinite() || !wz.isFinite()) continue
+                if (wx == 0f && wy == 0f && wz == 0f) continue
+
+                val dx = wx - camPos[0]
+                val dy = wy - camPos[1]
+                val dz = wz - camPos[2]
+                val distSq = dx * dx + dy * dy + dz * dz
+                if (distSq < 560f * 560f) {
+                    val sw = matrix[3] * wx + matrix[7] * wy + matrix[11] * wz + matrix[15]
+                    val ndcX = if (sw > 1f) (matrix[0] * wx + matrix[4] * wy + matrix[8] * wz + matrix[12]) / sw else 0f
+                    nearby.add(NearbyCand(actor, vt, rc, distSq, ndcX, sw))
+                }
+            }
+
+            nearby.sortBy { it.distSq }
+
+            // Prioritas 1: Actor dekat kamera yang punya Instigator == this (100% APawn / Karakter, bukan senjata)
+            for (c in nearby) {
+                val freq = vtableFreq[c.vtable] ?: 0
+                if (freq > 130) continue
+                val instOff = findSelfInstigatorOffset(c.actorPtr)
+                if (instOff > 0L) {
+                    localActorPtr = c.actorPtr
+                    autoInstigatorOff = instOff
+                    playerVtables.add(c.vtable)
+                    break
+                }
+            }
+
+            // Prioritas 2 (fallback): Actor terdekat di tengah kamera dengan frekuensi VTable wajar (<120)
+            if (playerVtables.isEmpty()) {
+                for (c in nearby) {
+                    val freq = vtableFreq[c.vtable] ?: 0
+                    if (freq in 1..120 && (c.distSq < 150f * 150f || (c.depthCm > 30f && abs(c.ndcX) < 0.45f))) {
+                        localActorPtr = c.actorPtr
+                        playerVtables.add(c.vtable)
+                        break
+                    }
+                }
+            }
+
+            if (playerVtables.isEmpty()) return
+        }
+
+        // 2. Kumpulkan seluruh karakter valid (lewat VTable karakter + Instigator check -> senjata/loot langsung dibuang)
+        val seenThisSweep = HashSet<Long>(96)
+        val matchedActors = ArrayList<CachedPlayer>(64)
+        val allPlayerPtrs = ArrayList<Long>(64)
+        var bestLocalDistSq = Float.MAX_VALUE
+        var bestLocalCandidate = 0L
+
+        for (i in 0 until ptrCount) {
+            val actor = cleanAddr(actorPtrBuf.getLong(i * 8))
+            if (actor == 0L || isInLibUe4(actor) || !seenThisSweep.add(actor)) continue
+            if (useAutoMode && nonPlayerCache.contains(actor)) continue
+
+            val vt = readPtr(actor)
+            if (!isInLibUe4(vt)) {
+                if (useAutoMode && nonPlayerCache.size < 4096) nonPlayerCache.add(actor)
+                continue
+            }
+
+            if (useAutoMode) {
+                var isPlayer = playerVtables.contains(vt)
+                // Izinkan VTable tambahan (misal AI Bot) HANYA jika juga punya Instigator == this
+                if (!isPlayer && autoInstigatorOff > 0L && playerVtables.size < 3) {
+                    if (readPtr(actor + autoInstigatorOff) == actor) {
+                        playerVtables.add(vt)
+                        isPlayer = true
+                    }
+                }
+                if (!isPlayer) {
+                    if (nonPlayerCache.size < 4096) nonPlayerCache.add(actor)
+                    continue
+                }
+            }
+
+            val rc = readPtr(actor + rOff)
+            if (rc == 0L || isInLibUe4(rc)) continue
+
+            allPlayerPtrs.add(actor)
+
+            if (hasCam && readBytes(rc + lOff, 12)) {
+                val wx = byteBuf.getFloat(0)
+                val wy = byteBuf.getFloat(4)
+                val wz = byteBuf.getFloat(8)
+                if (wx.isFinite() && wy.isFinite() && wz.isFinite()) {
+                    val dx = wx - camPos[0]
+                    val dy = wy - camPos[1]
+                    val dz = wz - camPos[2]
+                    val distSq = dx * dx + dy * dy + dz * dz
+                    if (distSq < 520f * 520f && distSq < bestLocalDistSq) {
+                        val sw = matrix[3] * wx + matrix[7] * wy + matrix[11] * wz + matrix[15]
+                        val ndcX = if (sw > 1f) (matrix[0] * wx + matrix[4] * wy + matrix[8] * wz + matrix[12]) / sw else 0f
+                        if (distSq < 150f * 150f || (sw > 30f && abs(ndcX) < 0.45f)) {
+                            bestLocalDistSq = distSq
+                            bestLocalCandidate = actor
+                        }
+                    }
+                }
+            }
+
+            matchedActors.add(CachedPlayer(actor, rc, -1))
+        }
+
+        if (bestLocalCandidate != 0L) {
+            localActorPtr = bestLocalCandidate
+        } else if (localActorPtr != 0L && !seenThisSweep.contains(localActorPtr)) {
+            localActorPtr = 0L
+        }
+
+        // 3. Auto-deteksi offset Health khusus pada daftar karakter (bukan senjata)
+        if (useAutoMode && autoHealthOff <= 0L && allPlayerPtrs.isNotEmpty()) {
+            val ordered = ArrayList<Long>(allPlayerPtrs.size)
+            if (localActorPtr != 0L) ordered.add(localActorPtr)
+            for (p in allPlayerPtrs) {
+                if (p != localActorPtr) ordered.add(p)
+            }
+            autoHealthOff = detectHealthOnPlayers(ordered)
+        }
+
+        // 4. Auto-deteksi offset TeamID menggunakan LocalPlayer sebagai referensi
+        if (useAutoMode && autoTeamIdOff <= 0L && localActorPtr != 0L && allPlayerPtrs.size >= 2) {
+            val others = allPlayerPtrs.filter { it != localActorPtr }
+            autoTeamIdOff = detectTeamIdOffset(localActorPtr, others)
+        }
+
+        val activeTeamOff = if (useAutoMode) autoTeamIdOff else manualTeamOff
+        localTeamId = if (activeTeamOff > 0L && localActorPtr != 0L) {
+            val tid = readInt(localActorPtr + activeTeamOff)
+            if (tid in 1..200) tid else -1
+        } else if (!useAutoMode && manualTeamFilter > 0) {
+            manualTeamFilter
+        } else {
+            -1
+        }
+
+        // 5. Bangun cache akhir (hanya musuh, tanpa diri sendiri & tanpa tim)
+        val activeHpOff = if (useAutoMode) autoHealthOff else manualHealthOff
+        val activeMaxHpOff = if (useAutoMode) {
+            if (autoHealthOff > 0L) autoHealthOff + autoMaxHealthStride else 0L
+        } else {
+            manualMaxHealthOff
+        }
+
+        cachedPlayers.clear()
+        for (p in matchedActors) {
+            if (p.actorPtr == localActorPtr) continue
+
+            if (!useAutoMode && activeHpOff > 0L) {
+                val hp = readFloat(p.actorPtr + activeHpOff)
+                if (!hp.isFinite() || hp <= 0.1f || hp > 150f) continue
+                if (activeMaxHpOff > 0L) {
+                    val mhp = readFloat(p.actorPtr + activeMaxHpOff)
+                    if (!mhp.isFinite() || mhp < 95f || mhp > 150f || hp > mhp + 1f) continue
+                }
+            }
+
+            if (activeTeamOff > 0L) {
+                val tid = readInt(p.actorPtr + activeTeamOff)
+                p.teamId = tid
+                if (localTeamId > 0 && tid == localTeamId) continue
+                if (!useAutoMode && (tid <= 0 || tid > 200)) continue
+            }
+
+            cachedPlayers.add(p)
+        }
+    }
+
     private fun currentAutoMask(): Int {
         var mask = 0
         if (autoWorldPtrAddr != 0L) mask = mask or MASK_WORLD
         if (autoMatrixAddr != 0L) mask = mask or MASK_MATRIX
         if (autoRootCompOff > 0L && autoRelLocOff > 0L) mask = mask or MASK_ROOTLOC
-        if (autoHealthOff > 0L) mask = mask or MASK_HEALTH
+        if (autoHealthOff > 0L || playerVtables.isNotEmpty()) mask = mask or MASK_HEALTH
         return mask
     }
 
@@ -595,7 +969,6 @@ class EspMemoryReader {
                 while (pos + 8 <= n) {
                     val ptr = cleanAddr(scanChunkBuf.getLong(pos))
                     if (ptr != 0L && (ptr and 0x7L) == 0L && !isInLibUe4(ptr) && seenPtrs.add(ptr)) {
-                        // 1. Cari ViewMatrix
                         if (autoMatrixAddr == 0L) {
                             val sub = readPtr(ptr + 0x20L)
                             if (sub != 0L && !isInLibUe4(sub)) {
@@ -616,7 +989,6 @@ class EspMemoryReader {
                             }
                         }
 
-                        // 2. Cari UWorld (1-level & 2-level via VTable libUE4)
                         if (autoWorldPtrAddr == 0L) {
                             val ptrVtable = readPtr(ptr)
                             if (isInLibUe4(ptrVtable) && seenWorldCands.add(ptr) && tryValidateWorldVtable(ptr)) {
@@ -683,6 +1055,7 @@ class EspMemoryReader {
         }
 
         val useAutoMode = (cfg[0] <= 0L || cfg[1] <= 0L)
+        val now = System.currentTimeMillis()
 
         var uWorld: Long
         var pLevelOff: Long
@@ -691,8 +1064,6 @@ class EspMemoryReader {
         var relLocOff: Long
         var healthOff: Long
         var maxHealthOff: Long
-        val teamIdOff = cfg[10]
-        val myTeamFilter = cfg[12].toInt()
 
         if (useAutoMode) {
             if (autoWorldPtrAddr == 0L || autoMatrixAddr == 0L) {
@@ -717,27 +1088,42 @@ class EspMemoryReader {
             }
 
             if (!readBytes(autoMatrixAddr, 64) || !isValidViewProjectionMatrix()) {
-                autoMatrixAddr = 0L
-                resetScanState()
+                consecutiveBadMatrix++
+                if (consecutiveBadMatrix >= MAX_BAD_FRAMES_BEFORE_RESET) {
+                    autoMatrixAddr = 0L
+                    consecutiveBadMatrix = 0
+                    resetScanState()
+                }
                 outFloats[16] = STATUS_SCANNING
                 outFloats[18] = currentAutoMask().toFloat()
                 return outFloats.copyOf(HEADER_FLOATS)
             }
+            consecutiveBadMatrix = 0
             for (i in 0 until 16) {
                 outFloats[i] = byteBuf.getFloat(i * 4)
             }
 
             uWorld = resolveAutoWorld()
             if (uWorld == 0L) {
-                autoWorldPtrAddr = 0L
-                autoRootCompOff = 0L
-                autoRelLocOff = 0L
-                autoHealthOff = 0L
-                resetScanState()
+                consecutiveBadWorld++
+                if (consecutiveBadWorld >= MAX_BAD_FRAMES_BEFORE_RESET) {
+                    autoWorldPtrAddr = 0L
+                    autoRootCompOff = 0L
+                    autoRelLocOff = 0L
+                    autoHealthOff = 0L
+                    autoTeamIdOff = 0L
+                    playerVtables.clear()
+                    cachedPlayers.clear()
+                    nonPlayerCache.clear()
+                    localActorPtr = 0L
+                    consecutiveBadWorld = 0
+                    resetScanState()
+                }
                 outFloats[16] = STATUS_SCANNING
                 outFloats[18] = currentAutoMask().toFloat()
                 return outFloats.copyOf(HEADER_FLOATS)
             }
+            consecutiveBadWorld = 0
 
             pLevelOff = autoPLevelOff
             actorArrOff = autoActorArrOff
@@ -786,20 +1172,12 @@ class EspMemoryReader {
 
         val pLevel = readPtr(uWorld + pLevelOff)
         if (pLevel == 0L) {
-            if (useAutoMode) {
-                autoWorldPtrAddr = 0L
-                resetScanState()
-            }
             outFloats[16] = STATUS_BAD_WORLD
             return outFloats.copyOf(HEADER_FLOATS)
         }
         val actorListPtr = readPtr(pLevel + actorArrOff)
         val rawActorCount = readInt(pLevel + actorArrOff + 8L)
         if (actorListPtr == 0L || rawActorCount <= 0 || rawActorCount > 25000) {
-            if (useAutoMode) {
-                autoWorldPtrAddr = 0L
-                resetScanState()
-            }
             outFloats[16] = STATUS_BAD_WORLD
             return outFloats.copyOf(HEADER_FLOATS)
         }
@@ -817,52 +1195,78 @@ class EspMemoryReader {
             }
         }
 
-        if (useAutoMode && healthOff <= 0L) {
-            val now = System.currentTimeMillis()
-            if (now - lastHealthRetryMs >= HEALTH_RETRY_MS) {
-                lastHealthRetryMs = now
-                autoHealthOff = detectHealthOffset(actorListPtr, rawActorCount, rootCompOff, relLocOff)
+        val hasCam = extractCameraPos(outFloats, camPos)
+
+        // Jalankan sweep hanya setiap 2 detik (atau saat cache kosong / ganti map)
+        if (actorListPtr != lastActorListPtr ||
+            (useAutoMode && playerVtables.isEmpty()) ||
+            now - lastSweepMs >= SWEEP_INTERVAL_MS
+        ) {
+            lastSweepMs = now
+            runPlayerDiscoverySweep(
+                actorListPtr, rawActorCount, outFloats, hasCam, useAutoMode,
+                cfg[6], cfg[7], cfg[8], cfg[9], cfg[10], cfg[12].toInt()
+            )
+            if (useAutoMode) {
                 healthOff = autoHealthOff
                 maxHealthOff = if (autoHealthOff > 0L) autoHealthOff + autoMaxHealthStride else 0L
             }
-            if (healthOff <= 0L) {
-                outFloats[16] = STATUS_AUTO_FAILED
-                outFloats[17] = currentAutoMask().toFloat()
-                outFloats[18] = rawActorCount.toFloat()
-                outFloats[19] = (scanTotalBytes / (1024f * 1024f))
-                return outFloats.copyOf(HEADER_FLOATS)
-            }
         }
 
-        val scanLimit = rawActorCount.coerceAtMost(MAX_SCAN_ACTORS)
+        // FAST LOOP: hanya baca pemain yang sudah di-cache (hemat CPU >300x)
         var enemyCount = 0
-
-        for (i in 0 until scanLimit) {
+        for (i in 0 until cachedPlayers.size) {
             if (enemyCount >= MAX_OUTPUT_ENEMIES) break
-            val actor = readPtr(actorListPtr + i * 8L)
-            if (actor == 0L) continue
+            val p = cachedPlayers[i]
+            if (p.actorPtr == localActorPtr) continue
 
-            val hp = readFloat(actor + healthOff)
-            if (!hp.isFinite() || hp <= 0.1f || hp > 150f) continue
-
-            val maxHp = if (maxHealthOff > 0L) readFloat(actor + maxHealthOff) else 100f
-            if (!maxHp.isFinite() || maxHp < 95f || maxHp > 150f || hp > maxHp + 1f) continue
-
-            if (!useAutoMode && teamIdOff > 0L) {
-                val tid = readInt(actor + teamIdOff)
-                if (tid <= 0 || tid > 200) continue
-                if (myTeamFilter > 0 && tid == myTeamFilter) continue
+            var hp = 100f
+            var maxHp = 100f
+            if (healthOff > 0L) {
+                hp = readFloat(p.actorPtr + healthOff)
+                if (!hp.isFinite() || hp <= 0.1f || hp > 150f) continue
+                if (maxHealthOff > 0L) {
+                    maxHp = readFloat(p.actorPtr + maxHealthOff)
+                    if (!maxHp.isFinite() || maxHp < 95f || maxHp > 150f || hp > maxHp + 1f) continue
+                }
             }
 
-            val rootComp = readPtr(actor + rootCompOff)
-            if (rootComp == 0L) continue
-
-            if (!readBytes(rootComp + relLocOff, 12)) continue
+            if (!readBytes(p.rootCompPtr + relLocOff, 12)) continue
             val wx = byteBuf.getFloat(0)
             val wy = byteBuf.getFloat(4)
             val wz = byteBuf.getFloat(8)
             if (!wx.isFinite() || !wy.isFinite() || !wz.isFinite()) continue
             if (wx == 0f && wy == 0f && wz == 0f) continue
+
+            // Filter cadangan agar tidak pernah menggambar diri sendiri (FPP & TPP)
+            if (hasCam) {
+                val cdx = wx - camPos[0]
+                val cdy = wy - camPos[1]
+                val cdz = wz - camPos[2]
+                val camDistSq = cdx * cdx + cdy * cdy + cdz * cdz
+                if (camDistSq < 150f * 150f) continue
+                if (localActorPtr == 0L && camDistSq < 430f * 430f) {
+                    val sw = outFloats[3] * wx + outFloats[7] * wy + outFloats[11] * wz + outFloats[15]
+                    if (sw > 1f) {
+                        val ndcX = (outFloats[0] * wx + outFloats[4] * wy + outFloats[8] * wz + outFloats[12]) / sw
+                        if (abs(ndcX) < 0.25f) continue
+                    }
+                }
+            }
+
+            // Deduplikasi 3D (jarak < 65 cm dianggap 1 tubuh yang sama -> anti ESP dobel)
+            var isDuplicate = false
+            for (k in 0 until enemyCount) {
+                val prevIdx = HEADER_FLOATS + k * FLOATS_PER_ENTITY
+                val ddx = wx - outFloats[prevIdx]
+                val ddy = wy - outFloats[prevIdx + 1]
+                val ddz = wz - outFloats[prevIdx + 2]
+                if (ddx * ddx + ddy * ddy + ddz * ddz < 65f * 65f) {
+                    isDuplicate = true
+                    break
+                }
+            }
+            if (isDuplicate) continue
 
             val baseIdx = HEADER_FLOATS + enemyCount * FLOATS_PER_ENTITY
             outFloats[baseIdx] = wx
@@ -877,7 +1281,12 @@ class EspMemoryReader {
         outFloats[16] = STATUS_OK
         outFloats[17] = rawActorCount.toFloat()
         outFloats[18] = enemyCount.toFloat()
-        outFloats[19] = if (useAutoMode) 1f else 0f
+        // Encode status: 2 = Auto + Filter Tim Aktif, 1 = Auto (Tim belum terkunci), 0 = Manual
+        outFloats[19] = when {
+            !useAutoMode -> 0f
+            autoTeamIdOff > 0L && localTeamId > 0 -> 2f
+            else -> 1f
+        }
 
         return outFloats.copyOf(HEADER_FLOATS + enemyCount * FLOATS_PER_ENTITY)
     }
@@ -902,6 +1311,18 @@ class EspMemoryReader {
         autoRootCompOff = 0L
         autoRelLocOff = 0L
         autoHealthOff = 0L
+        autoInstigatorOff = 0L
+        autoTeamIdOff = 0L
+        localActorPtr = 0L
+        localTeamId = -1
+        playerVtables.clear()
+        cachedPlayers.clear()
+        nonPlayerCache.clear()
+        lastActorListPtr = 0L
+        lastSweepMs = 0L
+        lastNonPlayerClearMs = 0L
+        consecutiveBadMatrix = 0
+        consecutiveBadWorld = 0
         lastDetectedActors = 0
         scanRegions = emptyList()
         scanRegionIdx = 0
